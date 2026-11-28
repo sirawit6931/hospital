@@ -796,6 +796,32 @@ func applyLatestHospitalRelocations() error {
 			).Error
 		}
 
+		// 1c. Ensure "อาคารศูนย์แพทยศาสตรศึกษาชั้นคลินิก" is connected to the walkway graph (via อาคารรังสีรักษา)
+		var medEdNode models.MapNode
+		if err := DB.Where("version_id = ? AND name ILIKE ?", ver.ID, "%ศูนย์แพทยศาสตรศึกษา%").
+			Order("id ASC").First(&medEdNode).Error; err == nil && medEdNode.ID > 0 {
+			var existingEdgeCount int64
+			DB.Model(&models.MapEdge{}).
+				Where("version_id = ? AND (from_node = ? OR to_node = ?)", ver.ID, medEdNode.ID, medEdNode.ID).
+				Count(&existingEdgeCount)
+			if existingEdgeCount == 0 {
+				var radNode models.MapNode
+				if err := DB.Where("version_id = ? AND is_building = true AND name ILIKE ?", ver.ID, "%รังสีรักษา%").
+					Order("id ASC").First(&radNode).Error; err == nil && radNode.ID > 0 {
+					_ = DB.Exec(`
+						INSERT INTO map_edges (version_id, from_node, to_node, distance_m, is_active, is_wheelchair_friendly, is_covered, is_indoor_passthrough, instruction, closure_reason, geom)
+						SELECT ?, ?, ?,
+						       ROUND(ST_Distance(a.geom::geography, b.geom::geography)::numeric, 2),
+						       true, true, false, false,
+						       'เดินตามถนนด้านทิศเหนือผ่านสระหนองจอก', '',
+						       ST_MakeLine(a.geom, b.geom)
+						FROM map_nodes a, map_nodes b
+						WHERE a.id = ? AND b.id = ?
+					`, ver.ID, medEdNode.ID, radNode.ID, medEdNode.ID, radNode.ID).Error
+				}
+			}
+		}
+
 		// 2. Find target "ตึก 10 ชั้น (ตึกร่มเย็น)" in this version
 		var romyen models.MapNode
 		if err := DB.Where("version_id = ? AND is_building = true AND (name ILIKE ? OR name ILIKE ?)", ver.ID, "%ร่มเย็น%", "%10 ชั้น%").

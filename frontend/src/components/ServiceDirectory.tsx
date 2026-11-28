@@ -1,17 +1,14 @@
 "use client";
 
 import { useMemo } from "react";
-import Link from "next/link";
 import {
   Accessibility,
   Building2,
   Car,
-  Compass,
   Headphones,
   Hospital,
   Info,
   Loader2,
-  Lock,
   Navigation,
   Phone,
   Pill,
@@ -287,29 +284,6 @@ export default function ServiceDirectory({
           );
         })
       )}
-
-      <div className="rounded-2xl bg-white border border-slate-200 p-4 space-y-2.5">
-        <h3 className="font-heading text-sm font-bold text-[#0F172A] flex items-center gap-2">
-          <Lock className="w-4 h-4 text-slate-600" />
-          <span>สำหรับเจ้าหน้าที่ดูแลระบบแผนที่</span>
-        </h3>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-          <Link
-            href="/admin/login"
-            className="min-h-[44px] px-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-teal-50 hover:border-teal-200 text-sm font-semibold text-slate-800 flex items-center justify-center gap-2 transition-colors"
-          >
-            <Lock className="w-4 h-4 text-[#0F766E]" />
-            <span>จัดการแผนที่ (Admin)</span>
-          </Link>
-          <Link
-            href="/admin/survey"
-            className="min-h-[44px] px-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-teal-50 hover:border-teal-200 text-sm font-semibold text-slate-800 flex items-center justify-center gap-2 transition-colors"
-          >
-            <Compass className="w-4 h-4 text-[#0F766E]" />
-            <span>เก็บพิกัดภาคสนาม</span>
-          </Link>
-        </div>
-      </div>
     </div>
   );
 }

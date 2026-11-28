@@ -111,6 +111,43 @@ h3,
   animation: gps-pulse 2s infinite;
 }
 
+/* Dimensional sonar ripple wave for focused/inspected building marker */
+@keyframes focus-ripple-wave {
+  0% {
+    transform: scale(0.45);
+    opacity: 0.72;
+  }
+  75% {
+    transform: scale(2.15);
+    opacity: 0.14;
+  }
+  100% {
+    transform: scale(2.45);
+    opacity: 0;
+  }
+}
+
+@keyframes focus-pin-bob {
+  0%, 100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-3px);
+  }
+}
+
+.focus-ripple-ring {
+  animation: focus-ripple-wave 2.1s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.focus-ripple-ring-delayed {
+  animation: focus-ripple-wave 2.1s cubic-bezier(0.22, 1, 0.36, 1) 0.95s infinite;
+}
+
+.focus-pin-bob {
+  animation: focus-pin-bob 2.2s ease-in-out infinite;
+}
+
 /* MapLibre GL JS Apple Maps style frosted controls */
 .maplibregl-ctrl-group {
   border-radius: 16px !important;

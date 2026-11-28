@@ -93,7 +93,39 @@ func GetRoute(c *gin.Context) {
 		return
 	}
 
-	// 2. Resolve starting node: explicit start_node_id (e.g. from QR code) or nearest node via PostGIS.
+	// 2. Load all edges of this version FIRST so GPS start-node resolution only picks
+	// a node connected to active walkways (never an orphan/unlinked node).
+	var allEdges []models.MapEdge
+	if err := config.DB.Where("version_id = ?", versionID).Find(&allEdges).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"error": "Failed to load map edges",
+		})
+		return
+	}
+
+	activeEdges := make([]models.MapEdge, 0, len(allEdges))
+	closedNotices := make([]ClosedEdgeNotice, 0)
+	connectedNodeSet := make(map[uint]bool)
+	for _, edge := range allEdges {
+		if edge.IsActive {
+			activeEdges = append(activeEdges, edge)
+			connectedNodeSet[edge.FromNode] = true
+			connectedNodeSet[edge.ToNode] = true
+		} else if reason := strings.TrimSpace(edge.ClosureReason); reason != "" {
+			closedNotices = append(closedNotices, ClosedEdgeNotice{
+				ID:            edge.ID,
+				FromNode:      edge.FromNode,
+				ToNode:        edge.ToNode,
+				ClosureReason: reason,
+			})
+		}
+	}
+	connectedNodeIDs := make([]uint, 0, len(connectedNodeSet))
+	for id := range connectedNodeSet {
+		connectedNodeIDs = append(connectedNodeIDs, id)
+	}
+
+	// 3. Resolve starting node: explicit start_node_id (e.g. from QR code) or nearest connected node via PostGIS.
 	var startNode models.MapNode
 	if startIDStr != "" {
 		startID64, err := strconv.ParseUint(startIDStr, 10, 64)
@@ -139,13 +171,24 @@ func GetRoute(c *gin.Context) {
 			return
 		}
 
-		nearestResult := config.DB.Raw(`
-			SELECT id, version_id, name, is_building, keywords, indoor_guide, image_url, lat, lng, created_at
-			FROM map_nodes
-			WHERE version_id = ?
-			ORDER BY geom <-> ST_SetSRID(ST_MakePoint(?, ?), 4326)
-			LIMIT 1
-		`, versionID, lng, lat).Scan(&startNode)
+		var nearestResult *gorm.DB
+		if len(connectedNodeIDs) > 0 {
+			nearestResult = config.DB.Raw(`
+				SELECT id, version_id, name, is_building, keywords, indoor_guide, image_url, lat, lng, created_at
+				FROM map_nodes
+				WHERE version_id = ? AND id IN ?
+				ORDER BY geom <-> ST_SetSRID(ST_MakePoint(?, ?), 4326)
+				LIMIT 1
+			`, versionID, connectedNodeIDs, lng, lat).Scan(&startNode)
+		} else {
+			nearestResult = config.DB.Raw(`
+				SELECT id, version_id, name, is_building, keywords, indoor_guide, image_url, lat, lng, created_at
+				FROM map_nodes
+				WHERE version_id = ?
+				ORDER BY geom <-> ST_SetSRID(ST_MakePoint(?, ?), 4326)
+				LIMIT 1
+			`, versionID, lng, lat).Scan(&startNode)
+		}
 		if nearestResult.Error != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{
 				"error": "Failed to find nearest starting node",
@@ -157,30 +200,6 @@ func GetRoute(c *gin.Context) {
 				"error": "ยังไม่มีข้อมูลจุดนำทางในแผนที่",
 			})
 			return
-		}
-	}
-
-	// 3. Load all edges of this version so we can route on active ones and surface closure_reason notices for closed ones.
-	var allEdges []models.MapEdge
-	if err := config.DB.Where("version_id = ?", versionID).Find(&allEdges).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"error": "Failed to load map edges",
-		})
-		return
-	}
-
-	activeEdges := make([]models.MapEdge, 0, len(allEdges))
-	closedNotices := make([]ClosedEdgeNotice, 0)
-	for _, edge := range allEdges {
-		if edge.IsActive {
-			activeEdges = append(activeEdges, edge)
-		} else if reason := strings.TrimSpace(edge.ClosureReason); reason != "" {
-			closedNotices = append(closedNotices, ClosedEdgeNotice{
-				ID:            edge.ID,
-				FromNode:      edge.FromNode,
-				ToNode:        edge.ToNode,
-				ClosureReason: reason,
-			})
 		}
 	}
 

@@ -23,6 +23,7 @@ import {
   bindMapNodesTo3DBuildings,
   type Building3DOverride,
   type Building3DProps,
+  type CustomMapElement,
   type Map3DOverridesPayload,
   type MapViewMode,
   type SakonHospital3DDataset,
@@ -45,6 +46,11 @@ interface Admin3DMapEditorProps {
   overrides3D?: Map3DOverridesPayload | null;
   selectedBuilding3DId?: string | null;
   selected3D?: Building3DOverride | null;
+  editVertices3D?: boolean;
+  activeVertexRing?: [number, number][] | null;
+  onLiveVertexRingChange?: (ring: [number, number][]) => void;
+  selectedElement?: CustomMapElement | null;
+  onLiveTransformElement?: (patch: Partial<CustomMapElement>) => void;
   isPlacingBlock3D?: boolean;
   ghostBlockTemplate?: {
     width_m: number;
@@ -134,6 +140,11 @@ export default function Admin3DMapEditor({
   overrides3D,
   selectedBuilding3DId,
   selected3D,
+  editVertices3D = false,
+  activeVertexRing = null,
+  onLiveVertexRingChange,
+  selectedElement = null,
+  onLiveTransformElement,
   isPlacingBlock3D = false,
   ghostBlockTemplate,
   onCancelPlacement3D,
@@ -155,6 +166,14 @@ export default function Admin3DMapEditor({
   const mapRef = useRef<maplibregl.Map | null>(null);
   const nodeMarkersRef = useRef<maplibregl.Marker[]>([]);
   const handleMarkersRef = useRef<maplibregl.Marker[]>([]);
+  const vertexMarkersRef = useRef<maplibregl.Marker[]>([]);
+  const elementMarkerRef = useRef<maplibregl.Marker | null>(null);
+  const onLiveVertexRingChangeRef = useRef(onLiveVertexRingChange);
+  const onLiveTransformElementRef = useRef(onLiveTransformElement);
+  useEffect(() => {
+    onLiveVertexRingChangeRef.current = onLiveVertexRingChange;
+    onLiveTransformElementRef.current = onLiveTransformElement;
+  }, [onLiveVertexRingChange, onLiveTransformElement]);
   const controlsPopoverRef = useRef<HTMLDivElement | null>(null);
   const legendPopoverRef = useRef<HTMLDivElement | null>(null);
 
@@ -1064,9 +1083,11 @@ export default function Admin3DMapEditor({
     }
   }, [mode, isPlacingBlock3D, mapReady]);
 
-  // Interactive 3D Transform Handles (Move + 4 Edge Resize + Rotate) in Mode 6
+  // Interactive 3D Transform Handles (Move + 4 Edge Resize + Rotate) in Mode 6 (hidden while Vertex Editor is active)
   const selectedIdForHandles =
-    mode === "customize_3d" && !isPlacingBlock3D ? selected3D?.id ?? null : null;
+    mode === "customize_3d" && !isPlacingBlock3D && !editVertices3D
+      ? selected3D?.id ?? null
+      : null;
 
   useEffect(() => {
     const map = mapRef.current;
@@ -1415,7 +1436,236 @@ export default function Admin3DMapEditor({
       type: "FeatureCollection",
       features: boundBuildings.labelFeatures,
     } as unknown as GeoJSON.FeatureCollection);
-  }, [boundBuildings, mapReady]);
+
+    if (effectiveDataset) {
+      const syncSource = (id: string, data: unknown) => {
+        const src = map.getSource(id) as maplibregl.GeoJSONSource | undefined;
+        if (src && data) src.setData(data as GeoJSON.FeatureCollection);
+      };
+      syncSource("parking", effectiveDataset.parking);
+      syncSource("greens", effectiveDataset.greens);
+      syncSource("water", effectiveDataset.water);
+      syncSource("walkways", effectiveDataset.walkways);
+      syncSource("trees", effectiveDataset.trees || EMPTY_FC);
+      syncSource("entrances", effectiveDataset.entrances);
+    }
+  }, [boundBuildings, effectiveDataset, mapReady]);
+
+  // Interactive Polygon Vertex Editor (corner drag, midpoint "+" insert, right-click delete)
+  useEffect(() => {
+    const map = mapRef.current;
+    for (const m of vertexMarkersRef.current) m.remove();
+    vertexMarkersRef.current = [];
+
+    if (
+      !map ||
+      !mapReady ||
+      mode !== "customize_3d" ||
+      !editVertices3D ||
+      !activeVertexRing ||
+      activeVertexRing.length < 3
+    ) {
+      return;
+    }
+
+    const ring = activeVertexRing;
+    const canvas = map.getCanvas();
+    const created: maplibregl.Marker[] = [];
+
+    // Corner vertex handles
+    ring.forEach(([vLng, vLat], idx) => {
+      const el = document.createElement("div");
+      el.title = "ลากเพื่อดัดมุม • คลิกขวาเพื่อลบมุม";
+      el.style.width = "16px";
+      el.style.height = "16px";
+      el.style.touchAction = "none";
+      el.className = "flex items-center justify-center select-none";
+      el.innerHTML = `<div style="width:15px;height:15px;border-radius:9999px;background:#FFFFFF;border:3px solid #0284C7;box-shadow:0 2px 6px rgba(15,23,42,0.45);cursor:grab;"></div>`;
+
+      el.addEventListener("pointerdown", (ev) => {
+        if (ev.button === 2) return;
+        ev.stopPropagation();
+        ev.preventDefault();
+        map.dragPan.disable();
+        map.dragRotate.disable();
+        map.doubleClickZoom.disable();
+        onBeginTransform3DRef.current?.();
+
+        const onMove = (me: PointerEvent) => {
+          me.preventDefault();
+          const rect = canvas.getBoundingClientRect();
+          const ll = map.unproject([me.clientX - rect.left, me.clientY - rect.top]);
+          const next = ring.map((pt, i) =>
+            i === idx
+              ? ([
+                Number(ll.lng.toFixed(6)),
+                Number(ll.lat.toFixed(6)),
+              ] as [number, number])
+              : pt
+          );
+          onLiveVertexRingChangeRef.current?.(next);
+        };
+        const onUp = () => {
+          window.removeEventListener("pointermove", onMove);
+          window.removeEventListener("pointerup", onUp);
+          window.removeEventListener("pointercancel", onUp);
+          map.dragPan.enable();
+          map.dragRotate.enable();
+          map.doubleClickZoom.enable();
+        };
+        window.addEventListener("pointermove", onMove, { passive: false });
+        window.addEventListener("pointerup", onUp);
+        window.addEventListener("pointercancel", onUp);
+      });
+
+      el.addEventListener("contextmenu", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (ring.length <= 3) return;
+        onBeginTransform3DRef.current?.();
+        const next = ring.filter((_, i) => i !== idx);
+        onLiveVertexRingChangeRef.current?.(next);
+      });
+
+      el.addEventListener("click", (ev) => ev.stopPropagation());
+
+      const marker = new maplibregl.Marker({ element: el, anchor: "center" })
+        .setLngLat([vLng, vLat])
+        .addTo(map);
+      created.push(marker);
+    });
+
+    // Edge midpoint "+" handles (click to insert a new corner)
+    ring.forEach(([lng1, lat1], idx) => {
+      const [lng2, lat2] = ring[(idx + 1) % ring.length];
+      const midLng = Number(((lng1 + lng2) / 2).toFixed(6));
+      const midLat = Number(((lat1 + lat2) / 2).toFixed(6));
+
+      const el = document.createElement("div");
+      el.title = "คลิกเพื่อเพิ่มจุดมุมใหม่ตรงกลางด้านนี้";
+      el.style.width = "16px";
+      el.style.height = "16px";
+      el.className = "flex items-center justify-center select-none";
+      el.innerHTML = `<div style="width:14px;height:14px;border-radius:9999px;background:#0F766E;border:2px solid #FFFFFF;color:#FFFFFF;font-size:11px;font-weight:700;line-height:10px;display:flex;align-items:center;justify-content:center;box-shadow:0 2px 6px rgba(15,23,42,0.35);cursor:pointer;">+</div>`;
+
+      el.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        onBeginTransform3DRef.current?.();
+        const next = [
+          ...ring.slice(0, idx + 1),
+          [midLng, midLat] as [number, number],
+          ...ring.slice(idx + 1),
+        ];
+        onLiveVertexRingChangeRef.current?.(next);
+      });
+      el.addEventListener("pointerdown", (ev) => ev.stopPropagation());
+
+      const marker = new maplibregl.Marker({ element: el, anchor: "center" })
+        .setLngLat([midLng, midLat])
+        .addTo(map);
+      created.push(marker);
+    });
+
+    vertexMarkersRef.current = created;
+    return () => {
+      for (const m of vertexMarkersRef.current) m.remove();
+      vertexMarkersRef.current = [];
+    };
+  }, [mapReady, mode, editVertices3D, activeVertexRing]);
+
+  // Draggable Center Move Handle for Selected Custom Campus Element (parking/green/water/walkway/tree/label)
+  const selectedElementId =
+    mode === "customize_3d" && !editVertices3D && selectedElement
+      ? selectedElement.id
+      : null;
+  const selectedElementRef = useRef(selectedElement);
+  useEffect(() => {
+    selectedElementRef.current = selectedElement;
+  }, [selectedElement]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    elementMarkerRef.current?.remove();
+    elementMarkerRef.current = null;
+    if (!map || !mapReady || !selectedElementId || !selectedElementRef.current) {
+      return;
+    }
+
+    const canvas = map.getCanvas();
+    const el = document.createElement("div");
+    el.title = "ลากเพื่อย้ายตำแหน่งองค์ประกอบบนแผนที่";
+    el.style.width = "30px";
+    el.style.height = "30px";
+    el.style.touchAction = "none";
+    el.className = "flex items-center justify-center select-none";
+    el.innerHTML = `<div style="width:30px;height:30px;border-radius:9999px;background:#0F766E;border:2.5px solid #FFFFFF;box-shadow:0 3px 10px rgba(15,23,42,0.45);display:flex;align-items:center;justify-content:center;cursor:move;"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="5 9 2 12 5 15"/><polyline points="9 5 12 2 15 5"/><polyline points="15 19 12 22 9 19"/><polyline points="19 9 22 12 19 15"/><line x1="2" y1="12" x2="22" y2="12"/><line x1="12" y1="2" x2="12" y2="22"/></svg></div>`;
+
+    el.addEventListener("pointerdown", (ev) => {
+      const snap = selectedElementRef.current;
+      if (!snap) return;
+      ev.stopPropagation();
+      ev.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      const startLL = map.unproject([ev.clientX - rect.left, ev.clientY - rect.top]);
+      map.dragPan.disable();
+      map.dragRotate.disable();
+      onBeginTransform3DRef.current?.();
+
+      const onMove = (me: PointerEvent) => {
+        me.preventDefault();
+        const r = canvas.getBoundingClientRect();
+        const currLL = map.unproject([me.clientX - r.left, me.clientY - r.top]);
+        const dLng = currLL.lng - startLL.lng;
+        const dLat = currLL.lat - startLL.lat;
+        const patch: Partial<CustomMapElement> = {
+          center_lat: Number((snap.center_lat + dLat).toFixed(6)),
+          center_lng: Number((snap.center_lng + dLng).toFixed(6)),
+        };
+        if (snap.polygon_ring && snap.polygon_ring.length >= 3) {
+          patch.polygon_ring = snap.polygon_ring.map(([pLng, pLat]) => [
+            Number((pLng + dLng).toFixed(6)),
+            Number((pLat + dLat).toFixed(6)),
+          ]);
+        }
+        onLiveTransformElementRef.current?.(patch);
+      };
+      const onUp = () => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointercancel", onUp);
+        map.dragPan.enable();
+        map.dragRotate.enable();
+      };
+      window.addEventListener("pointermove", onMove, { passive: false });
+      window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointercancel", onUp);
+    });
+    el.addEventListener("click", (ev) => ev.stopPropagation());
+
+    elementMarkerRef.current = new maplibregl.Marker({
+      element: el,
+      anchor: "center",
+    })
+      .setLngLat([
+        selectedElementRef.current.center_lng,
+        selectedElementRef.current.center_lat,
+      ])
+      .addTo(map);
+
+    return () => {
+      elementMarkerRef.current?.remove();
+      elementMarkerRef.current = null;
+    };
+  }, [selectedElementId, mapReady]);
+
+  useEffect(() => {
+    if (elementMarkerRef.current && selectedElement) {
+      elementMarkerRef.current.setLngLat([
+        selectedElement.center_lng,
+        selectedElement.center_lat,
+      ]);
+    }
+  }, [selectedElement]);
 
   // Sync Admin Edges GeoJSON
   useEffect(() => {
@@ -1470,12 +1720,12 @@ export default function Admin3DMapEditor({
     for (const track of surveys) {
       const pts = Array.isArray(track.points_json)
         ? track.points_json.filter(
-            (p) =>
-              Array.isArray(p) &&
-              p.length >= 2 &&
-              typeof p[0] === "number" &&
-              typeof p[1] === "number"
-          )
+          (p) =>
+            Array.isArray(p) &&
+            p.length >= 2 &&
+            typeof p[0] === "number" &&
+            typeof p[1] === "number"
+        )
         : [];
       if (pts.length < 2) continue;
       features.push({
@@ -1550,24 +1800,22 @@ export default function Admin3DMapEditor({
       const bg = isSelectedSource
         ? "#F59E0B"
         : mode === "delete"
-        ? "#DC2626"
-        : node.is_building
-        ? "#0F766E"
-        : "#1D4ED8";
+          ? "#DC2626"
+          : node.is_building
+            ? "#0F766E"
+            : "#1D4ED8";
 
       const el = document.createElement("button");
       el.type = "button";
-      el.title = `#${node.id} ${
-        node.name || (node.is_building ? "อาคาร" : "จุดแยกทางเดิน")
-      }`;
+      el.title = `#${node.id} ${node.name || (node.is_building ? "อาคาร" : "จุดแยกทางเดิน")
+        }`;
       el.style.width = `${size}px`;
       el.style.height = `${size}px`;
       el.className = "relative flex items-center justify-center cursor-pointer";
       el.innerHTML = `
-        ${
-          isSelectedSource
-            ? `<span style="position:absolute;inset:-6px;border-radius:9999px;border:3px solid #F59E0B;opacity:0.9;"></span>`
-            : ""
+        ${isSelectedSource
+          ? `<span style="position:absolute;inset:-6px;border-radius:9999px;border:3px solid #F59E0B;opacity:0.9;"></span>`
+          : ""
         }
         <span style="width:${size}px;height:${size}px;border-radius:9999px;background:${bg};border:2.5px solid #FFFFFF;box-shadow:0 2px 8px rgba(15,23,42,0.45);display:block;"></span>
       `;
@@ -1634,11 +1882,10 @@ export default function Admin3DMapEditor({
             title="ชั้นข้อมูลและการแสดงผลแผนที่"
             aria-label="ชั้นข้อมูลและการแสดงผลแผนที่"
             aria-expanded={controlsOpen}
-            className={`w-10 h-10 rounded-xl border shadow-md flex items-center justify-center transition-colors cursor-pointer ${
-              controlsOpen || translucentBuildings || !isTilted3D
-                ? "bg-[#0F766E] border-[#0F766E] text-white"
-                : "bg-white/95 backdrop-blur border-slate-200 text-slate-700 hover:bg-slate-50"
-            }`}
+            className={`w-10 h-10 rounded-xl border shadow-md flex items-center justify-center transition-colors cursor-pointer ${controlsOpen || translucentBuildings || !isTilted3D
+              ? "bg-[#0F766E] border-[#0F766E] text-white"
+              : "bg-white/95 backdrop-blur border-slate-200 text-slate-700 hover:bg-slate-50"
+              }`}
           >
             <Layers className="w-4 h-4" />
           </button>
@@ -1667,11 +1914,10 @@ export default function Admin3DMapEditor({
                     onChangeMapViewMode("3d");
                     setControlsOpen(false);
                   }}
-                  className={`min-h-[34px] rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 transition-colors cursor-pointer ${
-                    mapViewMode === "3d"
-                      ? "bg-[#0F766E] text-white shadow-xs"
-                      : "text-slate-600 hover:bg-white"
-                  }`}
+                  className={`min-h-[34px] rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 transition-colors cursor-pointer ${mapViewMode === "3d"
+                    ? "bg-[#0F766E] text-white shadow-xs"
+                    : "text-slate-600 hover:bg-white"
+                    }`}
                 >
                   <Box className="w-3.5 h-3.5" />
                   <span>3D</span>
@@ -1682,11 +1928,10 @@ export default function Admin3DMapEditor({
                     onChangeMapViewMode("satellite");
                     setControlsOpen(false);
                   }}
-                  className={`min-h-[34px] rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 transition-colors cursor-pointer ${
-                    mapViewMode === "satellite"
-                      ? "bg-[#0F766E] text-white shadow-xs"
-                      : "text-slate-600 hover:bg-white"
-                  }`}
+                  className={`min-h-[34px] rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 transition-colors cursor-pointer ${mapViewMode === "satellite"
+                    ? "bg-[#0F766E] text-white shadow-xs"
+                    : "text-slate-600 hover:bg-white"
+                    }`}
                 >
                   <Globe className="w-3.5 h-3.5" />
                   <span>ดาวเทียม</span>
@@ -1697,11 +1942,10 @@ export default function Admin3DMapEditor({
                     onChangeMapViewMode("street");
                     setControlsOpen(false);
                   }}
-                  className={`min-h-[34px] rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 transition-colors cursor-pointer ${
-                    mapViewMode === "street"
-                      ? "bg-[#0F766E] text-white shadow-xs"
-                      : "text-slate-600 hover:bg-white"
-                  }`}
+                  className={`min-h-[34px] rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 transition-colors cursor-pointer ${mapViewMode === "street"
+                    ? "bg-[#0F766E] text-white shadow-xs"
+                    : "text-slate-600 hover:bg-white"
+                    }`}
                 >
                   <MapIcon className="w-3.5 h-3.5" />
                   <span>ถนน</span>
@@ -1713,11 +1957,10 @@ export default function Admin3DMapEditor({
                 <button
                   type="button"
                   onClick={handleToggleTilt}
-                  className={`min-h-[36px] px-2.5 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
-                    !isTilted3D
-                      ? "bg-teal-50 border-teal-200 text-[#0F766E]"
-                      : "bg-white border-slate-200 text-slate-700 hover:bg-slate-50"
-                  }`}
+                  className={`min-h-[36px] px-2.5 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${!isTilted3D
+                    ? "bg-teal-50 border-teal-200 text-[#0F766E]"
+                    : "bg-white border-slate-200 text-slate-700 hover:bg-slate-50"
+                    }`}
                 >
                   <Box className="w-3.5 h-3.5" />
                   <span>{isTilted3D ? "มุมบน 2D" : "เอียง 3D"}</span>
@@ -1726,11 +1969,10 @@ export default function Admin3DMapEditor({
                 <button
                   type="button"
                   onClick={() => setTranslucentBuildings((prev) => !prev)}
-                  className={`min-h-[36px] px-2.5 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
-                    translucentBuildings
-                      ? "bg-[#0F766E] border-[#0F766E] text-white"
-                      : "bg-white border-slate-200 text-slate-700 hover:bg-slate-50"
-                  }`}
+                  className={`min-h-[36px] px-2.5 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${translucentBuildings
+                    ? "bg-[#0F766E] border-[#0F766E] text-white"
+                    : "bg-white border-slate-200 text-slate-700 hover:bg-slate-50"
+                    }`}
                 >
                   <Eye className="w-3.5 h-3.5" />
                   <span>โปร่งแสงตึก</span>
@@ -1821,11 +2063,10 @@ export default function Admin3DMapEditor({
             onClick={() => setLegendOpen((prev) => !prev)}
             title="คำอธิบายสี"
             aria-expanded={legendOpen}
-            className={`h-9 px-3 rounded-xl border shadow-md text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
-              legendOpen
-                ? "bg-[#0F766E] border-[#0F766E] text-white"
-                : "bg-white/95 backdrop-blur border-slate-200 text-slate-700 hover:bg-slate-50"
-            }`}
+            className={`h-9 px-3 rounded-xl border shadow-md text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${legendOpen
+              ? "bg-[#0F766E] border-[#0F766E] text-white"
+              : "bg-white/95 backdrop-blur border-slate-200 text-slate-700 hover:bg-slate-50"
+              }`}
           >
             <Info className="w-3.5 h-3.5" />
             <span>คำอธิบายสี</span>
@@ -1846,11 +2087,10 @@ export default function Admin3DMapEditor({
               type="button"
               onClick={() => setOrbitMode((prev) => !prev)}
               title="เปิดโหมดลากคลิกซ้ายเพื่อหมุนรอบ 360° และเอียงมุมมอง (หรือคลิกขวา/Shift+ลากได้ตลอด)"
-              className={`h-8 px-2.5 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
-                orbitMode
-                  ? "bg-[#0F766E] text-white"
-                  : "text-slate-700 hover:bg-slate-100"
-              }`}
+              className={`h-8 px-2.5 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${orbitMode
+                ? "bg-[#0F766E] text-white"
+                : "text-slate-700 hover:bg-slate-100"
+                }`}
             >
               <Orbit className="w-3.5 h-3.5" />
               <span>หมุน 360°</span>

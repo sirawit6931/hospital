@@ -44,6 +44,7 @@ import {
 import { rankBuildingsByQuery } from "@/lib/search";
 import AnnouncementBanner from "@/components/AnnouncementBanner";
 import BuildingCard from "@/components/BuildingCard";
+import BuildingDetailView from "@/components/BuildingDetailView";
 import RoutePanel from "@/components/RoutePanel";
 import ServiceDirectory from "@/components/ServiceDirectory";
 import ArrivalModal from "@/components/ArrivalModal";
@@ -80,7 +81,7 @@ const Public3DMap = dynamic(
   }
 );
 
-type PanelView = "none" | "buildings" | "route" | "services";
+type PanelView = "none" | "buildings" | "detail" | "route" | "services";
 
 const SNAP_THRESHOLD_METERS = 15;
 const ARRIVAL_THRESHOLD_METERS = 15;
@@ -88,6 +89,7 @@ const REROUTE_COOLDOWN_MS = 5000;
 
 export default function HomePage() {
   const [panelView, setPanelView] = useState<PanelView>("none");
+  const [detailBuilding, setDetailBuilding] = useState<MapNode | null>(null);
   const [activeChipId, setActiveChipId] = useState<string | null>(null);
   const [mapViewMode, setMapViewMode] = useState<MapViewMode>("3d");
   const [searchInput, setSearchInput] = useState("");
@@ -370,8 +372,8 @@ export default function HomePage() {
     if (typeof window === "undefined") return;
     const DeviceOrientationWithPermission = window.DeviceOrientationEvent as
       | (typeof DeviceOrientationEvent & {
-          requestPermission?: () => Promise<"granted" | "denied">;
-        })
+        requestPermission?: () => Promise<"granted" | "denied">;
+      })
       | undefined;
     if (typeof DeviceOrientationWithPermission?.requestPermission === "function") {
       DeviceOrientationWithPermission.requestPermission()
@@ -448,8 +450,9 @@ export default function HomePage() {
   }, [requestCompassPermission]);
 
   useEffect(() => {
-    // Check QR Code deep-link (?start_node=ID) & Admin Draft Preview (?preview_version_id=ID)
+    // Check QR Code deep-link (?start_node=ID or ?from=ID), Share deep-link (?to=ID), & Admin Draft Preview
     let qrNodeId: number | null = null;
+    let sharedTargetId: number | null = null;
     if (typeof window !== "undefined") {
       const params = new URLSearchParams(window.location.search);
       const previewParam = params.get("preview_version_id");
@@ -460,12 +463,19 @@ export default function HomePage() {
           setPreviewVersionId(parsedPreview);
         }
       }
-      const startParam = params.get("start_node");
+      const startParam = params.get("start_node") || params.get("from");
       if (startParam) {
         const parsed = Number(startParam);
         if (Number.isInteger(parsed) && parsed > 0) {
           qrNodeId = parsed;
           hasQrStartNodeRef.current = true;
+        }
+      }
+      const toParam = params.get("to");
+      if (toParam) {
+        const parsedTo = Number(toParam);
+        if (Number.isInteger(parsedTo) && parsedTo > 0) {
+          sharedTargetId = parsedTo;
         }
       }
     }
@@ -489,6 +499,23 @@ export default function HomePage() {
         })
         .catch(() => {
           hasQrStartNodeRef.current = false;
+        });
+    }
+
+    if (sharedTargetId !== null) {
+      api
+        .get<MapNode>(`/api/nodes/${sharedTargetId}`)
+        .then((res) => {
+          const node = res.data;
+          if (node && node.id) {
+            setDetailBuilding(node);
+            setFocusedNode(node);
+            setPanelView("detail");
+            setSheetDetent("half");
+          }
+        })
+        .catch(() => {
+          // Ignore invalid ?to= link
         });
     }
   }, [fetchBuildings, fetchPublicMetadata, acquireGpsLocation]);
@@ -1073,11 +1100,23 @@ export default function HomePage() {
     }
   };
 
+  const handleOpenBuildingDetail = useCallback((building: MapNode) => {
+    setDetailBuilding(building);
+    setFocusedNode(building);
+    setActiveChipId(null);
+    setPanelView("detail");
+    setSheetDetent("half");
+  }, []);
+
   const handleClosePanel = () => {
     if (panelView === "route") {
       setTargetBuilding(null);
       setRouteData(null);
       setRouteError(null);
+      setFocusedNode(null);
+    }
+    if (panelView === "detail") {
+      setDetailBuilding(null);
       setFocusedNode(null);
     }
     setActiveChipId(null);
@@ -1216,9 +1255,9 @@ export default function HomePage() {
 
   const qrOriginNotice =
     qrOriginNode &&
-    originMode === "building" &&
-    originBuildingId === qrOriginNode.id &&
-    !qrBannerDismissed ? (
+      originMode === "building" &&
+      originBuildingId === qrOriginNode.id &&
+      !qrBannerDismissed ? (
       <div className="mb-3 rounded-2xl bg-teal-50 border border-teal-200 px-3.5 py-2.5 flex items-center justify-between gap-2.5">
         <div className="flex items-start gap-2.5 min-w-0">
           <div className="w-8 h-8 rounded-lg bg-[#0F766E] text-white flex items-center justify-center shrink-0">
@@ -1253,46 +1292,47 @@ export default function HomePage() {
       </div>
     ) : null;
 
-  // Building List Content (shown inside Desktop Floating Card or Mobile Bottom Sheet)
+  // Category Filter Tabs (pinned in Fixed Sub-Header so scrolling building cards never eats tabs)
+  const buildingCategoryTabs = (
+    <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+      {filterChips.map((chip) => {
+        const isActive = activeFilter === chip.id;
+        const totalCount =
+          allBuildings.length > 0 ? allBuildings.length : buildings.length;
+        const countSuffix =
+          chip.id === "all" && totalCount > 0 ? ` (${totalCount})` : "";
+        return (
+          <button
+            key={chip.id}
+            type="button"
+            onClick={() => setActiveFilter(chip.id)}
+            className={`h-8 px-3 rounded-full text-xs font-semibold whitespace-nowrap border transition-colors inline-flex items-center gap-1.5 shrink-0 cursor-pointer ${isActive
+              ? "bg-[#0F766E] border-[#0F766E] text-white"
+              : "bg-slate-50 border-slate-200/90 text-slate-700 hover:border-teal-300 hover:text-[#0F766E]"
+              }`}
+          >
+            {chip.colorHex && (
+              <span
+                className="w-2 h-2 rounded-full shrink-0 border border-black/15"
+                style={{
+                  backgroundColor: isActive ? "#FFFFFF" : chip.colorHex,
+                }}
+              />
+            )}
+            <span>
+              {chip.label}
+              {countSuffix}
+            </span>
+          </button>
+        );
+      })}
+    </div>
+  );
+
+  // Building List Content (cards only — tabs are pinned in Fixed Sub-Header above)
   const searchContent = (
     <div className="space-y-3.5">
       {qrOriginNotice}
-
-      {/* Category Filter Chips (driven by GET /api/categories) */}
-      <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
-        {filterChips.map((chip) => {
-          const isActive = activeFilter === chip.id;
-          const totalCount =
-            allBuildings.length > 0 ? allBuildings.length : buildings.length;
-          const countSuffix =
-            chip.id === "all" && totalCount > 0 ? ` (${totalCount})` : "";
-          return (
-            <button
-              key={chip.id}
-              type="button"
-              onClick={() => setActiveFilter(chip.id)}
-              className={`h-8 px-3 rounded-full text-xs font-semibold whitespace-nowrap border transition-colors inline-flex items-center gap-1.5 cursor-pointer ${
-                isActive
-                  ? "bg-[#0F766E] border-[#0F766E] text-white"
-                  : "bg-slate-50 border-slate-200/90 text-slate-700 hover:border-teal-300 hover:text-[#0F766E]"
-              }`}
-            >
-              {chip.colorHex && (
-                <span
-                  className="w-2 h-2 rounded-full shrink-0 border border-black/15"
-                  style={{
-                    backgroundColor: isActive ? "#FFFFFF" : chip.colorHex,
-                  }}
-                />
-              )}
-              <span>
-                {chip.label}
-                {countSuffix}
-              </span>
-            </button>
-          );
-        })}
-      </div>
 
       {/* Building Cards List */}
       {isLoadingBuildings ? (
@@ -1345,13 +1385,14 @@ export default function HomePage() {
               building={building}
               categories={categories}
               originCoords={displayOriginCoords}
-              isSelected={targetBuilding?.id === building.id}
+              isSelected={
+                targetBuilding?.id === building.id ||
+                detailBuilding?.id === building.id
+              }
               searchQuery={searchInput}
               onSelectRoute={handleSelectRoute}
-              onFocusOnMap={(b) => {
-                setFocusedNode(b);
-                setSheetDetent("peek");
-              }}
+              onOpenDetail={handleOpenBuildingDetail}
+              onFocusOnMap={(b) => handleOpenBuildingDetail(b)}
             />
           ))}
         </div>
@@ -1444,7 +1485,7 @@ export default function HomePage() {
     isMockWalking,
     mockWalkProgress,
     hasLeftPanelOpen,
-    onSelectBuilding: handleSelectRoute,
+    onSelectBuilding: handleOpenBuildingDetail,
     onLocateMe: handleLocateMeClick,
     onChangeFollowUser: setFollowUser,
     onToggleHeadingUp: handleToggleHeadingUp,
@@ -1470,14 +1511,24 @@ export default function HomePage() {
     panelView === "route"
       ? targetBuilding?.name || "เส้นทางเดิน"
       : panelView === "services"
-      ? "จุดบริการ"
-      : searchInput.trim()
-      ? `ผลการค้นหา "${searchInput.trim()}"`
-      : `อาคารทั้งหมด (${filteredBuildings.length})`;
+        ? "จุดบริการ"
+        : searchInput.trim()
+          ? `ผลการค้นหา "${searchInput.trim()}"`
+          : `อาคารทั้งหมด (${filteredBuildings.length})`;
 
   const activePanelBody = (
     <>
       {panelView === "buildings" && searchContent}
+      {panelView === "detail" && detailBuilding && (
+        <BuildingDetailView
+          building={detailBuilding}
+          categories={categories}
+          originCoords={displayOriginCoords}
+          onSelectRoute={handleSelectRoute}
+          onBack={() => setPanelView("buildings")}
+          onClose={handleClosePanel}
+        />
+      )}
       {panelView === "route" && (
         <>
           {arrivalBannerInPanel}
@@ -1498,9 +1549,40 @@ export default function HomePage() {
     </>
   );
 
-  // Mobile Bottom Sheet compact peek header (adapts cleanly to route vs explore vs directory)
+  // Mobile Bottom Sheet compact peek header (omitted in expanded/half detail view so BuildingDetailView is never duplicated)
   const mobileSheetHeader =
-    panelView === "route" && targetBuilding ? (
+    panelView === "detail" && detailBuilding ? (
+      sheetDetent === "peek" ? (
+        <div className="flex items-center justify-between gap-2.5">
+          <div className="min-w-0 flex-1">
+            <div className="font-heading text-[15px] font-bold text-[#0F172A] truncate">
+              {detailBuilding.name}
+            </div>
+            <p className="text-[11.5px] text-slate-500 truncate">
+              ลากขึ้นเพื่อดูรูปภาพและแผนก
+            </p>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => handleSelectRoute(detailBuilding)}
+              className="h-9 px-3.5 rounded-full bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-sm cursor-pointer whitespace-nowrap"
+            >
+              <Navigation className="w-3.5 h-3.5" />
+              <span>ดูเส้นทาง</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleClosePanel}
+              aria-label="ปิดรายละเอียดอาคาร"
+              className="w-9 h-9 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      ) : null
+    ) : panelView === "route" && targetBuilding ? (
       <div className="flex items-center justify-between gap-2.5">
         <div className="min-w-0 flex-1">
           <div className="font-heading text-[15px] font-bold text-[#0F172A] truncate">
@@ -1510,12 +1592,12 @@ export default function HomePage() {
             {isLoadingRoute
               ? "กำลังคำนวณเส้นทาง..."
               : routeData
-              ? `${Math.max(1, Math.round(routeData.estimated_walk_min))} นาที · ${Math.round(
+                ? `${Math.max(1, Math.round(routeData.estimated_walk_min))} นาที · ${Math.round(
                   routeData.total_distance_m
                 )} ม.`
-              : routeError
-              ? "ไม่สามารถคำนวณเส้นทางได้"
-              : "เลือกเส้นทาง"}
+                : routeError
+                  ? "ไม่สามารถคำนวณเส้นทางได้"
+                  : "เลือกเส้นทาง"}
           </div>
         </div>
 
@@ -1654,37 +1736,49 @@ export default function HomePage() {
       {!isNavigating && panelView !== "none" && (
         <aside className="hidden md:flex fixed top-[72px] left-4 bottom-4 z-[500] w-[380px] flex-col pointer-events-none">
           <div className="pointer-events-auto rounded-[20px] bg-white/96 backdrop-blur-xl border border-black/[0.08] shadow-[0_8px_32px_rgba(15,23,42,0.14)] flex flex-col max-h-full overflow-hidden">
-            {/* Clean Floating Card Header */}
-            <div className="shrink-0 px-4 py-3 border-b border-slate-100 flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 min-w-0">
-                {panelView === "route" && (
-                  <button
-                    type="button"
-                    onClick={() => setPanelView("buildings")}
-                    title="กลับไปรายชื่ออาคาร"
-                    aria-label="กลับไปรายชื่ออาคาร"
-                    className="w-7 h-7 rounded-full hover:bg-slate-100 text-slate-600 flex items-center justify-center shrink-0 cursor-pointer"
-                  >
-                    <ChevronLeft className="w-4 h-4" />
-                  </button>
-                )}
-                <h2 className="font-heading text-[15px] font-bold text-[#0F172A] truncate">
-                  {activePanelTitle}
-                </h2>
+            {/* Clean Floating Card Header (omitted in "detail" view because BuildingDetailView has Google Maps edge-to-edge hero image with floating Back/Close buttons) */}
+            {panelView !== "detail" && (
+              <div className="shrink-0 px-4 py-3 border-b border-slate-100 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  {panelView === "route" && (
+                    <button
+                      type="button"
+                      onClick={() => setPanelView("buildings")}
+                      title="กลับไปรายชื่ออาคาร"
+                      aria-label="กลับไปรายชื่ออาคาร"
+                      className="w-7 h-7 rounded-full hover:bg-slate-100 text-slate-600 flex items-center justify-center shrink-0 cursor-pointer"
+                    >
+                      <ChevronLeft className="w-4 h-4" />
+                    </button>
+                  )}
+                  <h2 className="font-heading text-[15px] font-bold text-[#0F172A] truncate">
+                    {activePanelTitle}
+                  </h2>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleClosePanel}
+                  aria-label="ปิดแผงข้อมูล"
+                  title="ปิด"
+                  className="w-7 h-7 rounded-full hover:bg-slate-100 text-slate-500 hover:text-slate-800 flex items-center justify-center shrink-0 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={handleClosePanel}
-                aria-label="ปิดแผงข้อมูล"
-                title="ปิด"
-                className="w-7 h-7 rounded-full hover:bg-slate-100 text-slate-500 hover:text-slate-800 flex items-center justify-center shrink-0 cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
+            )}
+
+            {/* Fixed Sub-Header for Category Filter Tabs on Desktop */}
+            {panelView === "buildings" && (
+              <div className="shrink-0 px-3.5 py-2.5 border-b border-slate-100 bg-white">
+                {buildingCategoryTabs}
+              </div>
+            )}
 
             {/* Scrollable Panel Body */}
-            <div className="flex-1 min-h-0 overflow-y-auto p-3.5">
+            <div
+              className={`flex-1 min-h-0 overflow-y-auto overscroll-contain ${panelView === "detail" ? "p-0" : "p-3.5"
+                }`}
+            >
               {activePanelBody}
             </div>
           </div>
@@ -1701,8 +1795,20 @@ export default function HomePage() {
               setPanelView("buildings");
             }
           }}
-          peekHeightPx={panelView === "route" && targetBuilding ? 92 : 88}
+          peekHeightPx={
+            (panelView === "route" && targetBuilding) ||
+              (panelView === "detail" && detailBuilding)
+              ? 92
+              : 88
+          }
+          topClearancePx={122}
+          noBodyPadding={panelView === "detail"}
           headerContent={mobileSheetHeader}
+          stickySubHeader={
+            panelView === "buildings" || panelView === "none"
+              ? buildingCategoryTabs
+              : undefined
+          }
         >
           {activePanelBody}
         </MobileBottomSheet>

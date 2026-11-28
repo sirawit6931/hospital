@@ -17,51 +17,75 @@ var map3DMu sync.RWMutex
 
 // Building3DOverride represents admin customizations to an existing 3D building footprint.
 type Building3DOverride struct {
-	ID           string   `json:"id"`
-	Name         string   `json:"name,omitempty"`
-	ShortName    string   `json:"short_name,omitempty"`
-	CenterLat    float64  `json:"center_lat"`
-	CenterLng    float64  `json:"center_lng"`
-	WidthM       float64  `json:"width_m"`
-	DepthM       float64  `json:"depth_m"`
-	AngleDeg     float64  `json:"angle_deg"`
-	Height       float64  `json:"height"`
-	BaseHeight   float64  `json:"base_height"`
-	Color        string   `json:"color"`
-	Hidden       bool     `json:"hidden,omitempty"`
-	LinkedNodeID *uint    `json:"linked_node_id,omitempty"`
-	ScaleX       *float64 `json:"scale_x,omitempty"`
-	ScaleY       *float64 `json:"scale_y,omitempty"`
+	ID           string       `json:"id"`
+	Name         string       `json:"name,omitempty"`
+	ShortName    string       `json:"short_name,omitempty"`
+	CenterLat    float64      `json:"center_lat"`
+	CenterLng    float64      `json:"center_lng"`
+	WidthM       float64      `json:"width_m"`
+	DepthM       float64      `json:"depth_m"`
+	AngleDeg     float64      `json:"angle_deg"`
+	Height       float64      `json:"height"`
+	BaseHeight   float64      `json:"base_height"`
+	Color        string       `json:"color"`
+	Hidden       bool         `json:"hidden,omitempty"`
+	LinkedNodeID *uint        `json:"linked_node_id,omitempty"`
+	ScaleX       *float64     `json:"scale_x,omitempty"`
+	ScaleY       *float64     `json:"scale_y,omitempty"`
+	PolygonRing  [][2]float64 `json:"polygon_ring,omitempty"`
 }
 
 // Custom3DPart represents an admin-created extruded 3D wing or standalone custom building box.
 type Custom3DPart struct {
-	ID           string  `json:"id"`
-	ParentID     string  `json:"parent_id,omitempty"`
-	Name         string  `json:"name"`
-	ShortName    string  `json:"short_name"`
-	IsWing       bool    `json:"is_wing"`
-	CenterLat    float64 `json:"center_lat"`
-	CenterLng    float64 `json:"center_lng"`
-	WidthM       float64 `json:"width_m"`
-	DepthM       float64 `json:"depth_m"`
-	AngleDeg     float64 `json:"angle_deg"`
-	Height       float64 `json:"height"`
-	BaseHeight   float64 `json:"base_height"`
-	Color        string  `json:"color"`
-	LinkedNodeID *uint   `json:"linked_node_id,omitempty"`
+	ID           string       `json:"id"`
+	ParentID     string       `json:"parent_id,omitempty"`
+	Name         string       `json:"name"`
+	ShortName    string       `json:"short_name"`
+	IsWing       bool         `json:"is_wing"`
+	CenterLat    float64      `json:"center_lat"`
+	CenterLng    float64      `json:"center_lng"`
+	WidthM       float64      `json:"width_m"`
+	DepthM       float64      `json:"depth_m"`
+	AngleDeg     float64      `json:"angle_deg"`
+	Height       float64      `json:"height"`
+	BaseHeight   float64      `json:"base_height"`
+	Color        string       `json:"color"`
+	LinkedNodeID *uint        `json:"linked_node_id,omitempty"`
+	PolygonRing  [][2]float64 `json:"polygon_ring,omitempty"`
 }
 
-// Map3DOverridesPayload stores all admin 3D building edits & added extruded wings.
+// CustomMapElement represents an admin-placed campus element: parking, green lawn,
+// water pond, covered walkway canopy, 3D tree, or freeform text label.
+type CustomMapElement struct {
+	ID          string       `json:"id"`
+	Kind        string       `json:"kind"` // parking | green | water | walkway | tree | label
+	Name        string       `json:"name"`
+	CenterLat   float64      `json:"center_lat"`
+	CenterLng   float64      `json:"center_lng"`
+	WidthM      float64      `json:"width_m,omitempty"`
+	DepthM      float64      `json:"depth_m,omitempty"`
+	AngleDeg    float64      `json:"angle_deg,omitempty"`
+	RadiusM     float64      `json:"radius_m,omitempty"`
+	Height      float64      `json:"height,omitempty"`
+	BaseHeight  float64      `json:"base_height,omitempty"`
+	Color       string       `json:"color,omitempty"`
+	PolygonRing [][2]float64 `json:"polygon_ring,omitempty"`
+}
+
+// Map3DOverridesPayload stores all admin 3D building edits, added wings, and campus elements.
 type Map3DOverridesPayload struct {
-	Overrides   map[string]Building3DOverride `json:"overrides"`
-	CustomParts []Custom3DPart                `json:"custom_parts"`
+	Overrides        map[string]Building3DOverride `json:"overrides"`
+	CustomParts      []Custom3DPart                `json:"custom_parts"`
+	CustomElements   []CustomMapElement            `json:"custom_elements,omitempty"`
+	HiddenElementIDs []string                      `json:"hidden_element_ids,omitempty"`
 }
 
 func defaultMap3DPayload() Map3DOverridesPayload {
 	return Map3DOverridesPayload{
-		Overrides:   map[string]Building3DOverride{},
-		CustomParts: []Custom3DPart{},
+		Overrides:        map[string]Building3DOverride{},
+		CustomParts:      []Custom3DPart{},
+		CustomElements:   []CustomMapElement{},
+		HiddenElementIDs: []string{},
 	}
 }
 
@@ -92,6 +116,12 @@ func readMap3DPayloadUnlocked(versionID uint) (Map3DOverridesPayload, error) {
 		}
 		if payload.CustomParts == nil {
 			payload.CustomParts = []Custom3DPart{}
+		}
+		if payload.CustomElements == nil {
+			payload.CustomElements = []CustomMapElement{}
+		}
+		if payload.HiddenElementIDs == nil {
+			payload.HiddenElementIDs = []string{}
 		}
 		return payload, nil
 	}
@@ -152,8 +182,10 @@ func cloneMap3DOverridesFile(srcVersionID, dstVersionID uint, oldToNewNodeID map
 	}
 
 	return writeMap3DPayloadUnlocked(map3DVersionFilePath(dstVersionID), Map3DOverridesPayload{
-		Overrides:   clonedOverrides,
-		CustomParts: clonedParts,
+		Overrides:        clonedOverrides,
+		CustomParts:      clonedParts,
+		CustomElements:   payload.CustomElements,
+		HiddenElementIDs: payload.HiddenElementIDs,
 	})
 }
 
@@ -208,6 +240,12 @@ func SaveMap3DOverrides(c *gin.Context) {
 	}
 	if payload.CustomParts == nil {
 		payload.CustomParts = []Custom3DPart{}
+	}
+	if payload.CustomElements == nil {
+		payload.CustomElements = []CustomMapElement{}
+	}
+	if payload.HiddenElementIDs == nil {
+		payload.HiddenElementIDs = []string{}
 	}
 
 	map3DMu.Lock()

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   AlertTriangle,
   ChevronLeft,
@@ -10,6 +10,35 @@ import {
   X,
 } from "lucide-react";
 import type { Announcement } from "@/lib/api";
+
+const DISMISSED_STORAGE_KEY = "sakon_nav_dismissed_announcements_v1";
+
+function loadDismissedIds(): Set<number> {
+  if (typeof window === "undefined") return new Set();
+  try {
+    const raw = window.sessionStorage.getItem(DISMISSED_STORAGE_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(
+      parsed.filter((n): n is number => typeof n === "number" && Number.isFinite(n))
+    );
+  } catch {
+    return new Set();
+  }
+}
+
+function saveDismissedIds(ids: Set<number>) {
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.setItem(
+      DISMISSED_STORAGE_KEY,
+      JSON.stringify(Array.from(ids))
+    );
+  } catch {
+    // Ignore storage quota errors in private browsing
+  }
+}
 
 interface AnnouncementBannerProps {
   announcements: Announcement[];
@@ -30,8 +59,14 @@ export default function AnnouncementBanner({
   compact = false,
   floating = false,
 }: AnnouncementBannerProps) {
-  const [dismissedIds, setDismissedIds] = useState<Set<number>>(new Set());
+  const [dismissedIds, setDismissedIds] = useState<Set<number>>(() =>
+    loadDismissedIds()
+  );
   const [currentIdx, setCurrentIdx] = useState(0);
+
+  useEffect(() => {
+    setDismissedIds(loadDismissedIds());
+  }, []);
 
   const visible = announcements.filter(
     (a) => isAnnouncementActiveNow(a) && !dismissedIds.has(a.id)
@@ -73,7 +108,11 @@ export default function AnnouncementBanner({
   const handleDismiss = () => {
     setDismissedIds((prev) => {
       const next = new Set(prev);
-      next.add(active.id);
+      // Dismiss all currently visible announcements when user taps X so banner closes immediately
+      for (const item of visible) {
+        next.add(item.id);
+      }
+      saveDismissedIds(next);
       return next;
     });
     setCurrentIdx(0);

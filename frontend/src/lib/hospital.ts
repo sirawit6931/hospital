@@ -2,7 +2,7 @@ import type { Category, MapNode, RouteResponse } from "./api";
 
 // Real Sakon Nakhon Hospital campus center (OSM way/494975554, Charoen Muang Rd.)
 export const HOSPITAL_CENTER: [number, number] = [17.1633, 104.1580];
-export const HOSPITAL_DEFAULT_ZOOM = 17;
+export const HOSPITAL_DEFAULT_ZOOM = 16.5;
 
 export const ESRI_SATELLITE_URL =
   "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}";

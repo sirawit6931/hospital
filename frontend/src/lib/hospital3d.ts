@@ -79,6 +79,7 @@ export interface Building3DOverride {
   color: string;
   hidden?: boolean;
   linked_node_id?: number | null;
+  polygon_ring?: [number, number][];
 }
 
 export interface Custom3DPart {
@@ -96,16 +97,45 @@ export interface Custom3DPart {
   base_height: number;
   color: string;
   linked_node_id?: number | null;
+  polygon_ring?: [number, number][];
+}
+
+export type CustomMapElementKind =
+  | "parking"
+  | "green"
+  | "water"
+  | "walkway"
+  | "tree"
+  | "label";
+
+export interface CustomMapElement {
+  id: string;
+  kind: CustomMapElementKind;
+  name: string;
+  center_lat: number;
+  center_lng: number;
+  width_m?: number;
+  depth_m?: number;
+  angle_deg?: number;
+  radius_m?: number;
+  height?: number;
+  base_height?: number;
+  color?: string;
+  polygon_ring?: [number, number][];
 }
 
 export interface Map3DOverridesPayload {
   overrides: Record<string, Building3DOverride>;
   custom_parts: Custom3DPart[];
+  custom_elements?: CustomMapElement[];
+  hidden_element_ids?: string[];
 }
 
 export const EMPTY_MAP_3D_OVERRIDES: Map3DOverridesPayload = {
   overrides: {},
   custom_parts: [],
+  custom_elements: [],
+  hidden_element_ids: [],
 };
 
 export const WALL_MAP_COLOR_PRESETS: { label: string; color: string }[] = [
@@ -377,6 +407,58 @@ export function createRectBuildingRing(
   });
 }
 
+export function createCircleRing(
+  lat: number,
+  lng: number,
+  radiusM = 3.5,
+  segments = 10
+): number[][] {
+  const cosLat = Math.cos((lat * Math.PI) / 180);
+  const mPerDegLat = 111320;
+  const mPerDegLng = 111320 * cosLat;
+  const r = Math.max(1, radiusM);
+  const ring: number[][] = [];
+  for (let i = 0; i <= segments; i++) {
+    const theta = (i / segments) * Math.PI * 2;
+    ring.push([
+      Number((lng + (Math.cos(theta) * r) / mPerDegLng).toFixed(6)),
+      Number((lat + (Math.sin(theta) * r) / mPerDegLat).toFixed(6)),
+    ]);
+  }
+  return ring;
+}
+
+export function closePolygonRing(ring: [number, number][]): number[][] {
+  if (ring.length === 0) return [];
+  const first = ring[0];
+  const last = ring[ring.length - 1];
+  const closed: number[][] = ring.map(([lng, lat]) => [
+    Number(lng.toFixed(6)),
+    Number(lat.toFixed(6)),
+  ]);
+  if (first[0] !== last[0] || first[1] !== last[1]) {
+    closed.push([Number(first[0].toFixed(6)), Number(first[1].toFixed(6))]);
+  }
+  return closed;
+}
+
+export function ringCentroid(ring: [number, number][]): {
+  lat: number;
+  lng: number;
+} {
+  if (ring.length === 0) return { lat: 17.1633, lng: 104.1581 };
+  let sumLng = 0;
+  let sumLat = 0;
+  for (const [lng, lat] of ring) {
+    sumLng += lng;
+    sumLat += lat;
+  }
+  return {
+    lng: Number((sumLng / ring.length).toFixed(6)),
+    lat: Number((sumLat / ring.length).toFixed(6)),
+  };
+}
+
 function createSyntheticBuildingPolygon(
   lat: number,
   lng: number,
@@ -398,6 +480,8 @@ export function apply3DOverrides(
   if (!payload) return dataset;
   const overrides = payload.overrides || {};
   const customParts = payload.custom_parts || [];
+  const customElements = payload.custom_elements || [];
+  const hiddenIds = new Set(payload.hidden_element_ids || []);
 
   const updatedBuildings: GeoJSONPolygonFeature<Building3DProps>[] = [];
   for (const feat of dataset.buildings.features) {
@@ -414,6 +498,11 @@ export function apply3DOverrides(
     const nextW = ov.width_m ?? feat.properties.width_m ?? 28;
     const nextD = ov.depth_m ?? feat.properties.depth_m ?? 20;
     const nextAngle = ov.angle_deg ?? feat.properties.angle_deg ?? -24;
+    const hasCustomRing =
+      Array.isArray(ov.polygon_ring) && ov.polygon_ring.length >= 3;
+    const centroid = hasCustomRing
+      ? ringCentroid(ov.polygon_ring!)
+      : { lat: nextLat, lng: nextLng };
 
     updatedBuildings.push({
       ...feat,
@@ -424,8 +513,8 @@ export function apply3DOverrides(
           ov.short_name !== undefined
             ? ov.short_name
             : feat.properties.short_name,
-        center_lat: nextLat,
-        center_lng: nextLng,
+        center_lat: centroid.lat,
+        center_lng: centroid.lng,
         width_m: nextW,
         depth_m: nextD,
         angle_deg: nextAngle,
@@ -441,13 +530,20 @@ export function apply3DOverrides(
       geometry: {
         type: "Polygon",
         coordinates: [
-          createRectBuildingRing(nextLat, nextLng, nextW, nextD, nextAngle),
+          hasCustomRing
+            ? closePolygonRing(ov.polygon_ring!)
+            : createRectBuildingRing(nextLat, nextLng, nextW, nextD, nextAngle),
         ],
       },
     });
   }
 
   for (const part of customParts) {
+    const hasCustomRing =
+      Array.isArray(part.polygon_ring) && part.polygon_ring.length >= 3;
+    const centroid = hasCustomRing
+      ? ringCentroid(part.polygon_ring!)
+      : { lat: part.center_lat, lng: part.center_lng };
     updatedBuildings.push({
       type: "Feature",
       properties: {
@@ -466,23 +562,173 @@ export function apply3DOverrides(
         width_m: part.width_m,
         depth_m: part.depth_m,
         angle_deg: part.angle_deg,
-        center_lat: part.center_lat,
-        center_lng: part.center_lng,
+        center_lat: centroid.lat,
+        center_lng: centroid.lng,
         linked_node_id: part.linked_node_id ?? null,
       },
       geometry: {
         type: "Polygon",
         coordinates: [
-          createRectBuildingRing(
-            part.center_lat,
-            part.center_lng,
-            part.width_m,
-            part.depth_m,
-            part.angle_deg
-          ),
+          hasCustomRing
+            ? closePolygonRing(part.polygon_ring!)
+            : createRectBuildingRing(
+                part.center_lat,
+                part.center_lng,
+                part.width_m,
+                part.depth_m,
+                part.angle_deg
+              ),
         ],
       },
     });
+  }
+
+  // Merge custom campus elements (parking, greens, water, walkways, 3D trees, freeform labels)
+  const parkingFeatures = dataset.parking.features.filter(
+    (f) => !hiddenIds.has(f.properties.id)
+  );
+  const greenFeatures = dataset.greens.features.filter(
+    (f) => !hiddenIds.has(f.properties.id)
+  );
+  const waterFeatures = dataset.water.features.filter(
+    (f) => !hiddenIds.has(f.properties.id)
+  );
+  const walkwayFeatures = dataset.walkways.features.filter(
+    (f) => !hiddenIds.has(f.properties.id)
+  );
+  const treeFeatures = (dataset.trees?.features || []).filter(
+    (f) => !hiddenIds.has(f.properties.id)
+  );
+  const entranceFeatures = dataset.entrances.features.filter(
+    (f) => !hiddenIds.has(f.properties.id)
+  );
+
+  for (const el of customElements) {
+    const hasRing =
+      Array.isArray(el.polygon_ring) && el.polygon_ring.length >= 3;
+    const centroid = hasRing
+      ? ringCentroid(el.polygon_ring!)
+      : { lat: el.center_lat, lng: el.center_lng };
+
+    const getPolyRing = (defW: number, defD: number) =>
+      hasRing
+        ? closePolygonRing(el.polygon_ring!)
+        : createRectBuildingRing(
+            el.center_lat,
+            el.center_lng,
+            el.width_m ?? defW,
+            el.depth_m ?? defD,
+            el.angle_deg ?? -24
+          );
+
+    if (el.kind === "parking") {
+      parkingFeatures.push({
+        type: "Feature",
+        properties: {
+          id: el.id,
+          name: el.name || "ลานจอดรถ",
+          short_name: el.name || "ลานจอดรถ",
+        },
+        geometry: {
+          type: "Polygon",
+          coordinates: [getPolyRing(30, 18)],
+        },
+      });
+      if (el.name?.trim()) {
+        entranceFeatures.push({
+          type: "Feature",
+          properties: {
+            id: `${el.id}-lbl`,
+            name: el.name.trim(),
+            kind: "parking",
+          },
+          geometry: {
+            type: "Point",
+            coordinates: [centroid.lng, centroid.lat],
+          },
+        });
+      }
+    } else if (el.kind === "green") {
+      greenFeatures.push({
+        type: "Feature",
+        properties: {
+          id: el.id,
+          name: el.name || "สนามหญ้า",
+        },
+        geometry: {
+          type: "Polygon",
+          coordinates: [getPolyRing(24, 16)],
+        },
+      });
+    } else if (el.kind === "water") {
+      waterFeatures.push({
+        type: "Feature",
+        properties: {
+          id: el.id,
+          name: el.name || "สระน้ำ",
+        },
+        geometry: {
+          type: "Polygon",
+          coordinates: [getPolyRing(28, 18)],
+        },
+      });
+      if (el.name?.trim()) {
+        entranceFeatures.push({
+          type: "Feature",
+          properties: {
+            id: `${el.id}-lbl`,
+            name: el.name.trim(),
+            kind: "water",
+          },
+          geometry: {
+            type: "Point",
+            coordinates: [centroid.lng, centroid.lat],
+          },
+        });
+      }
+    } else if (el.kind === "walkway") {
+      walkwayFeatures.push({
+        type: "Feature",
+        properties: {
+          id: el.id,
+          name: el.name || "ทางเชื่อมมีหลังคา",
+          height: el.height ?? 4.2,
+        },
+        geometry: {
+          type: "Polygon",
+          coordinates: [getPolyRing(26, 4.5)],
+        },
+      });
+    } else if (el.kind === "tree") {
+      treeFeatures.push({
+        type: "Feature",
+        properties: {
+          id: el.id,
+          base_height: el.base_height ?? 2,
+          height: el.height ?? 6.5,
+          color: el.color || "#4D9A3D",
+        },
+        geometry: {
+          type: "Polygon",
+          coordinates: [
+            createCircleRing(el.center_lat, el.center_lng, el.radius_m ?? 3.5),
+          ],
+        },
+      });
+    } else if (el.kind === "label" && el.name?.trim()) {
+      entranceFeatures.push({
+        type: "Feature",
+        properties: {
+          id: el.id,
+          name: el.name.trim(),
+          kind: "entrance",
+        },
+        geometry: {
+          type: "Point",
+          coordinates: [el.center_lng, el.center_lat],
+        },
+      });
+    }
   }
 
   return {
@@ -491,6 +737,12 @@ export function apply3DOverrides(
       type: "FeatureCollection",
       features: updatedBuildings,
     },
+    parking: { type: "FeatureCollection", features: parkingFeatures },
+    greens: { type: "FeatureCollection", features: greenFeatures },
+    water: { type: "FeatureCollection", features: waterFeatures },
+    walkways: { type: "FeatureCollection", features: walkwayFeatures },
+    trees: { type: "FeatureCollection", features: treeFeatures },
+    entrances: { type: "FeatureCollection", features: entranceFeatures },
   };
 }
 

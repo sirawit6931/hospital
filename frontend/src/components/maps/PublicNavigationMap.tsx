@@ -10,7 +10,6 @@ import {
   Pane,
   Polygon,
   Polyline,
-  Popup,
   TileLayer,
   Tooltip,
   ZoomControl,
@@ -216,9 +215,23 @@ function MapViewportController({
   }, [map, routePath, mockGpsEnabled, isNavigating]);
 
   useEffect(() => {
-    if (focusedNode) {
-      map.flyTo([focusedNode.lat, focusedNode.lng], 18, { duration: 0.6 });
+    if (!focusedNode) return;
+    const targetZoom = Math.max(map.getZoom(), 18);
+    const pt = map.project([focusedNode.lat, focusedNode.lng], targetZoom);
+    const isDesktop = typeof window !== "undefined" && window.innerWidth >= 768;
+    if (isDesktop) {
+      // Shift center left so building sits cleanly in visible right area beside 380px side card
+      pt.x -= 180;
+    } else {
+      // Shift center down so building sits dead-center in upper visible map area (between top ~120px and bottom ~50% sheet)
+      const vh = typeof window !== "undefined" ? window.innerHeight : 800;
+      const topBar = 122;
+      const bottomSheetHalf = Math.round(vh * 0.48);
+      const offsetY = (bottomSheetHalf - topBar) / 2;
+      pt.y += offsetY;
     }
+    const adjusted = map.unproject(pt, targetZoom);
+    map.flyTo(adjusted, targetZoom, { duration: 0.6 });
   }, [map, focusedNode]);
 
   useEffect(() => {
@@ -599,10 +612,24 @@ export default function PublicNavigationMap({
         {/* Hospital Building Pins */}
         {buildings.map((building) => {
           const isTarget = targetBuilding?.id === building.id;
+          const isFocused = !isTarget && focusedNode?.id === building.id;
           const badge = classifyBuilding(building, categories);
           const pinColor = isTarget ? "#BE123C" : badge.accentColor || "#0F766E";
           const icon = isTarget
             ? targetIcon
+            : isFocused
+            ? L.divIcon({
+                className: "",
+                html: `<div style="position:relative;width:44px;height:44px;display:flex;align-items:center;justify-content:center;">
+                  <span class="focus-ripple-ring" style="position:absolute;width:28px;height:28px;border-radius:9999px;border:2px solid #0F766E;background:rgba(15,118,110,0.16);pointer-events:none;"></span>
+                  <span class="focus-ripple-ring-delayed" style="position:absolute;width:28px;height:28px;border-radius:9999px;border:1.5px solid #14B8A6;background:rgba(20,184,166,0.10);pointer-events:none;"></span>
+                  <div class="focus-pin-bob" style="position:relative;width:22px;height:22px;border-radius:9999px;background:linear-gradient(145deg,#14B8A6 0%,#0F766E 100%);border:3px solid #FFFFFF;box-shadow:0 4px 12px rgba(15,118,110,0.45),0 2px 4px rgba(15,23,42,0.25);display:flex;align-items:center;justify-content:center;">
+                    <span style="width:7px;height:7px;border-radius:9999px;background:#FFFFFF;"></span>
+                  </div>
+                </div>`,
+                iconSize: [44, 44],
+                iconAnchor: [22, 22],
+              })
             : createPinIcon(pinColor, 26, false);
 
           return (
@@ -610,7 +637,7 @@ export default function PublicNavigationMap({
               key={`bldg-${building.id}`}
               position={[building.lat, building.lng]}
               icon={icon}
-              zIndexOffset={isTarget ? 1000 : 100}
+              zIndexOffset={isTarget ? 1000 : isFocused ? 900 : 100}
               eventHandlers={{
                 click: (e) => {
                   if (mockGpsEnabled) {
@@ -631,28 +658,6 @@ export default function PublicNavigationMap({
               >
                 {building.name}
               </Tooltip>
-              {!mockGpsEnabled && (
-                <Popup>
-                  <div className="min-w-[190px] space-y-2">
-                    <div className="font-heading font-bold text-sm text-[#0F172A]">
-                      {building.name}
-                    </div>
-                    {building.keywords && (
-                      <p className="text-xs text-slate-600 line-clamp-2">
-                        {building.keywords}
-                      </p>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => onSelectBuilding(building)}
-                      className="w-full min-h-[38px] px-3 rounded-lg bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
-                    >
-                      <Navigation className="w-3.5 h-3.5" />
-                      <span>นำทางไปอาคารนี้</span>
-                    </button>
-                  </div>
-                </Popup>
-              )}
             </Marker>
           );
         })}

@@ -6,6 +6,8 @@ import {
   Activity,
   Baby,
   Building2,
+  ChevronLeft,
+  ChevronRight,
   Headphones,
   HeartPulse,
   MapPin,
@@ -37,6 +39,13 @@ export interface QuickPoiChip {
 }
 
 export const QUICK_POI_CHIPS: QuickPoiChip[] = [
+  {
+    id: "poi-all",
+    label: "ตึกทั้งหมด",
+    icon: Building2,
+    iconColor: "#334155",
+    action: { type: "all_buildings" },
+  },
   {
     id: "poi-er",
     label: "ฉุกเฉิน ER",
@@ -78,13 +87,6 @@ export const QUICK_POI_CHIPS: QuickPoiChip[] = [
     icon: Headphones,
     iconColor: "#475569",
     action: { type: "services" },
-  },
-  {
-    id: "poi-all",
-    label: "ตึกทั้งหมด",
-    icon: Building2,
-    iconColor: "#334155",
-    action: { type: "all_buildings" },
   },
 ];
 
@@ -149,9 +151,37 @@ export default function FloatingSearchOverlay({
   const router = useRouter();
   const [dropdownOpen, setDropdownOpen] = useState(false);
   const [highlightedIndex, setHighlightedIndex] = useState(-1);
+  const [chipsCollapsed, setChipsCollapsed] = useState(false);
   const wrapperRef = useRef<HTMLDivElement | null>(null);
+  const chipsRailRef = useRef<HTMLDivElement | null>(null);
+  const [canScrollLeft, setCanScrollLeft] = useState(false);
+  const [canScrollRight, setCanScrollRight] = useState(false);
   const tapCountRef = useRef(0);
   const lastTapAtRef = useRef(0);
+
+  const updateChipsScrollState = () => {
+    const el = chipsRailRef.current;
+    if (!el) return;
+    setCanScrollLeft(el.scrollLeft > 4);
+    setCanScrollRight(el.scrollLeft + el.clientWidth < el.scrollWidth - 4);
+  };
+
+  useEffect(() => {
+    if (chipsCollapsed) return;
+    updateChipsScrollState();
+    const timer = window.setTimeout(updateChipsScrollState, 150);
+    window.addEventListener("resize", updateChipsScrollState);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("resize", updateChipsScrollState);
+    };
+  }, [chipsCollapsed]);
+
+  const scrollChipsBy = (delta: number) => {
+    const el = chipsRailRef.current;
+    if (!el) return;
+    el.scrollBy({ left: delta, behavior: "smooth" });
+  };
 
   const handleLogoTap = () => {
     const now = Date.now();
@@ -427,33 +457,90 @@ export default function FloatingSearchOverlay({
         )}
       </div>
 
-      {/* 2. Quick POI Chips Rail (Google Maps horizontal pill style) */}
-      <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pointer-events-auto pb-0.5 pr-12 md:pr-16">
-        {QUICK_POI_CHIPS.map((chip) => {
-          const Icon = chip.icon;
-          const isActive = activeChipId === chip.id;
-          return (
-            <button
-              key={chip.id}
-              type="button"
-              onClick={() => {
-                setDropdownOpen(false);
-                onSelectPoiChip(chip);
+      {/* 2. Quick POI Chips Rail (Clean flex row: collapse button shrink-0 + isolated scrollable chip rail) */}
+      <div className="w-full md:flex-1 min-w-0 flex items-center gap-2 pointer-events-auto md:mr-14">
+        {/* Collapse / Expand Icon Button as separate flex item (never overlaps "ตึกทั้งหมด") */}
+        <button
+          type="button"
+          onClick={() => setChipsCollapsed((prev) => !prev)}
+          aria-label={
+            chipsCollapsed ? "กางแถบเมนูหมวดด่วน" : "ย่อแถบเมนูหมวดด่วน"
+          }
+          title={chipsCollapsed ? "กางแถบเมนูหมวดด่วน" : "ย่อแถบเมนูหมวดด่วน"}
+          aria-expanded={!chipsCollapsed}
+          className="h-9 w-9 rounded-full bg-white/95 hover:bg-white border border-black/[0.08] shadow-[0_2px_8px_rgba(15,23,42,0.10)] text-slate-600 hover:text-[#0F766E] flex items-center justify-center shrink-0 transition-colors cursor-pointer"
+        >
+          {chipsCollapsed ? (
+            <ChevronRight className="w-4 h-4" />
+          ) : (
+            <ChevronLeft className="w-4 h-4" />
+          )}
+        </button>
+
+        {!chipsCollapsed && (
+          <div className="relative flex-1 min-w-0 flex items-center overflow-hidden">
+            {canScrollLeft && (
+              <button
+                type="button"
+                onClick={() => scrollChipsBy(-220)}
+                aria-label="เลื่อนแท็บไปทางซ้าย"
+                className="hidden md:flex shrink-0 mr-1.5 w-8 h-8 rounded-full bg-white/95 hover:bg-white border border-black/[0.08] shadow-[0_2px_8px_rgba(15,23,42,0.14)] text-slate-700 hover:text-[#0F766E] items-center justify-center cursor-pointer transition-colors"
+              >
+                <ChevronLeft className="w-4 h-4" />
+              </button>
+            )}
+
+            <div
+              ref={chipsRailRef}
+              onScroll={updateChipsScrollState}
+              onWheel={(e) => {
+                const el = chipsRailRef.current;
+                if (!el || el.scrollWidth <= el.clientWidth) return;
+                if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+                  el.scrollLeft += e.deltaY;
+                }
               }}
-              className={`h-9 px-3.5 rounded-full text-[12.5px] font-semibold whitespace-nowrap inline-flex items-center gap-1.5 border transition-all cursor-pointer shrink-0 ${
-                isActive
-                  ? "bg-[#0F766E] border-[#0F766E] text-white shadow-[0_4px_12px_rgba(15,118,110,0.28)]"
-                  : "bg-white/94 backdrop-blur-md border-black/[0.07] text-slate-700 shadow-[0_2px_8px_rgba(15,23,42,0.08)] hover:bg-white hover:text-[#0F172A]"
-              }`}
+              className="flex-1 min-w-0 flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5 pr-4 md:pr-1 scroll-smooth"
             >
-              <Icon
-                className="w-3.5 h-3.5 shrink-0"
-                style={{ color: isActive ? "#FFFFFF" : chip.iconColor }}
-              />
-              <span>{chip.label}</span>
-            </button>
-          );
-        })}
+              {QUICK_POI_CHIPS.map((chip) => {
+                const Icon = chip.icon;
+                const isActive = activeChipId === chip.id;
+                return (
+                  <button
+                    key={chip.id}
+                    type="button"
+                    onClick={() => {
+                      setDropdownOpen(false);
+                      onSelectPoiChip(chip);
+                    }}
+                    className={`h-9 px-3.5 rounded-full text-[12.5px] font-semibold whitespace-nowrap inline-flex items-center gap-1.5 border transition-all cursor-pointer shrink-0 ${
+                      isActive
+                        ? "bg-[#0F766E] border-[#0F766E] text-white shadow-[0_4px_12px_rgba(15,118,110,0.28)]"
+                        : "bg-white/94 backdrop-blur-md border-black/[0.07] text-slate-700 shadow-[0_2px_8px_rgba(15,23,42,0.08)] hover:bg-white hover:text-[#0F172A]"
+                    }`}
+                  >
+                    <Icon
+                      className="w-3.5 h-3.5 shrink-0"
+                      style={{ color: isActive ? "#FFFFFF" : chip.iconColor }}
+                    />
+                    <span>{chip.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {canScrollRight && (
+              <button
+                type="button"
+                onClick={() => scrollChipsBy(220)}
+                aria-label="เลื่อนแท็บไปทางขวา"
+                className="hidden md:flex shrink-0 ml-1.5 w-8 h-8 rounded-full bg-white/95 hover:bg-white border border-black/[0.08] shadow-[0_2px_8px_rgba(15,23,42,0.14)] text-slate-700 hover:text-[#0F766E] items-center justify-center cursor-pointer transition-colors"
+              >
+                <ChevronRight className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

@@ -39,6 +39,7 @@ interface BuildingCardProps {
   searchQuery?: string;
   onSelectRoute: (building: MapNode) => void;
   onFocusOnMap?: (building: MapNode) => void;
+  onOpenDetail?: (building: MapNode) => void;
 }
 
 const DEFAULT_VISIBLE_FLOORS = 4;
@@ -81,6 +82,7 @@ export default function BuildingCard({
   searchQuery = "",
   onSelectRoute,
   onFocusOnMap,
+  onOpenDetail,
 }: BuildingCardProps) {
   const [showAllFloors, setShowAllFloors] = useState(false);
   const [detailModalOpen, setDetailModalOpen] = useState(false);
@@ -179,7 +181,7 @@ export default function BuildingCard({
             <h3 className="font-heading text-[16px] font-bold text-[#0F172A] leading-snug group-hover:text-[#0F766E] transition-colors">
               {building.name || `อาคาร #${building.id}`}
             </h3>
-            <div className="mt-0.5 flex items-center flex-wrap gap-x-2 gap-y-1">
+            <div className="mt-1 flex items-center flex-wrap gap-x-2 gap-y-1">
               <p className="text-[12.5px] text-slate-500 leading-snug">
                 {badge.subtitle}
               </p>
@@ -194,73 +196,40 @@ export default function BuildingCard({
             </div>
           </button>
 
-          <span
-            className="shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-bold border max-w-[140px]"
-            style={{
-              color: badge.badgeStyle.text,
-              backgroundColor: badge.badgeStyle.bg,
-              borderColor: badge.badgeStyle.border,
-            }}
-            title={badgeDisplayText}
+          {/* Compact Building Photo / Placeholder Thumbnail */}
+          <button
+            type="button"
+            onClick={() =>
+              onOpenDetail ? onOpenDetail(building) : openGalleryAt(0)
+            }
+            aria-label={`ดูรูปภาพและรายละเอียด ${building.name || `อาคาร #${building.id}`}`}
+            className="relative w-[88px] h-[68px] shrink-0 rounded-xl overflow-hidden border border-slate-200 bg-slate-50 hover:border-[#0F766E] transition-all cursor-pointer group"
           >
-            <span
-              className="w-2 h-2 rounded-full shrink-0"
-              style={{ backgroundColor: badge.accentColor }}
-            />
-            <span className="truncate">{badgeDisplayText}</span>
-          </span>
-        </div>
-
-        {/* Multi-Photo Preview Strip (when building has 1 or more photos) */}
-        {images.length > 0 && (
-          <div className="mt-3 space-y-1.5">
-            <button
-              type="button"
-              onClick={() => openGalleryAt(0)}
-              className="relative w-full h-32 rounded-xl overflow-hidden border border-slate-200 bg-slate-100 group cursor-pointer block"
-            >
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img
-                src={images[0]}
-                alt={building.name}
-                className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform duration-300"
-              />
-              <span className="absolute bottom-2 right-2 px-2 py-0.5 rounded-full bg-slate-900/75 text-white text-[11px] font-bold inline-flex items-center gap-1 backdrop-blur-xs">
-                <ImageIcon className="w-3 h-3" />
-                <span>
-                  {images.length > 1
-                    ? `ดูทั้งหมด ${images.length} รูป`
-                    : "ดูรูปและรายละเอียด"}
+            {images.length > 0 ? (
+              <>
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src={images[0]}
+                  alt={building.name || `อาคาร #${building.id}`}
+                  className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                />
+                {images.length > 1 && (
+                  <span className="absolute bottom-1 right-1 px-1.5 py-0.5 rounded-md bg-slate-900/75 text-white text-[10px] font-bold inline-flex items-center gap-0.5 backdrop-blur-xs">
+                    <ImageIcon className="w-2.5 h-2.5" />
+                    <span>{images.length}</span>
+                  </span>
+                )}
+              </>
+            ) : (
+              <div className="w-full h-full flex flex-col items-center justify-center gap-1 px-1.5 bg-gradient-to-br from-slate-50 to-slate-100/90 border border-dashed border-slate-300/80 rounded-xl text-slate-400 group-hover:text-[#0F766E] transition-colors">
+                <ImageIcon className="w-4 h-4 shrink-0" />
+                <span className="text-[9.5px] font-semibold leading-tight text-center line-clamp-2 w-full">
+                  {building.name || `อาคาร #${building.id}`}
                 </span>
-              </span>
-            </button>
-
-            {images.length > 1 && (
-              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
-                {images.slice(0, 5).map((imgUrl, idx) => (
-                  <button
-                    key={`${building.id}-thumb-${idx}`}
-                    type="button"
-                    onClick={() => openGalleryAt(idx)}
-                    className="relative w-14 h-10 rounded-lg overflow-hidden border border-slate-200 hover:border-[#0F766E] shrink-0 cursor-pointer"
-                  >
-                    {/* eslint-disable-next-line @next/next/no-img-element */}
-                    <img
-                      src={imgUrl}
-                      alt={`รูปที่ ${idx + 1}`}
-                      className="w-full h-full object-cover"
-                    />
-                    {idx === 4 && images.length > 5 && (
-                      <span className="absolute inset-0 bg-slate-900/65 text-white text-[11px] font-bold flex items-center justify-center">
-                        +{images.length - 5}
-                      </span>
-                    )}
-                  </button>
-                ))}
               </div>
             )}
-          </div>
-        )}
+          </button>
+        </div>
 
         {/* Compact Floor-by-Floor 2-Column Summary Grid */}
         {floorGroups.length > 0 && (
@@ -330,27 +299,29 @@ export default function BuildingCard({
           )}
 
         <div className="mt-3.5 pt-3 border-t border-slate-100 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5 text-[13.5px] font-semibold text-slate-700">
-            <Footprints className="w-4 h-4 text-[#047857]" />
-            <span>{combinedLabel}</span>
+          <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-slate-600 min-w-0 truncate">
+            <Footprints className="w-3.5 h-3.5 text-[#047857] shrink-0" />
+            <span className="truncate">{combinedLabel}</span>
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
-              onClick={() => openGalleryAt(0)}
-              className="min-h-[42px] px-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+              onClick={() =>
+                onOpenDetail ? onOpenDetail(building) : openGalleryAt(0)
+              }
+              className="h-9 px-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold inline-flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
             >
-              <Info className="w-3.5 h-3.5 text-[#0F766E]" />
+              <Info className="w-3.5 h-3.5 text-[#0F766E] shrink-0" />
               <span>รายละเอียด</span>
             </button>
 
             <button
               type="button"
               onClick={() => onSelectRoute(building)}
-              className="min-h-[42px] px-4 rounded-xl bg-[#0F766E] hover:bg-[#115E59] active:bg-[#134E4A] text-white text-sm font-semibold inline-flex items-center gap-2 shadow-sm transition-colors cursor-pointer"
+              className="h-9 px-3.5 rounded-xl bg-[#0F766E] hover:bg-[#115E59] active:bg-[#134E4A] text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-sm transition-colors cursor-pointer whitespace-nowrap"
             >
-              <Navigation className="w-4 h-4" />
+              <Navigation className="w-3.5 h-3.5 shrink-0" />
               <span>ดูเส้นทาง</span>
             </button>
           </div>
