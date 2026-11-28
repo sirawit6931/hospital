@@ -25,6 +25,7 @@ import {
   type Category,
   type MapNode,
 } from "@/lib/api";
+import { useConfirm } from "@/components/providers/ConfirmDialogProvider";
 
 type SettingsTab = "categories" | "announcements" | "qrcode" | "backup";
 
@@ -60,6 +61,7 @@ const LEVEL_STYLES: Record<string, { label: string; cls: string }> = {
 };
 
 export default function AdminSettingsPage() {
+  const confirm = useConfirm();
   const [activeTab, setActiveTab] = useState<SettingsTab>("announcements");
   const [categories, setCategories] = useState<Category[]>([]);
   const [announcements, setAnnouncements] = useState<Announcement[]>([]);
@@ -68,14 +70,8 @@ export default function AdminSettingsPage() {
 
   const [catModal, setCatModal] = useState<CategoryForm | null>(null);
   const [annModal, setAnnModal] = useState<AnnouncementForm | null>(null);
-  const [deleteTarget, setDeleteTarget] = useState<{
-    kind: "category" | "announcement";
-    id: number;
-    label: string;
-  } | null>(null);
 
   const [isSaving, setIsSaving] = useState(false);
-  const [isDeleting, setIsDeleting] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
 
   // QR Code Generator state
@@ -248,26 +244,34 @@ export default function AdminSettingsPage() {
     }
   };
 
-  const handleConfirmDelete = async () => {
-    if (!deleteTarget) return;
-    setIsDeleting(true);
-    try {
-      if (deleteTarget.kind === "category") {
-        await api.delete(`/api/admin/categories/${deleteTarget.id}`);
-        setCategories((prev) => prev.filter((c) => c.id !== deleteTarget.id));
-      } else {
-        await api.delete(`/api/admin/announcements/${deleteTarget.id}`);
-        setAnnouncements((prev) =>
-          prev.filter((a) => a.id !== deleteTarget.id)
-        );
-      }
-      showToast("success", `ลบ "${deleteTarget.label}" เรียบร้อยแล้ว`);
-      setDeleteTarget(null);
-    } catch (err) {
-      showToast("error", extractApiError(err, "ไม่สามารถลบข้อมูลได้"));
-    } finally {
-      setIsDeleting(false);
-    }
+  const requestDelete = async (target: {
+    kind: "category" | "announcement";
+    id: number;
+    label: string;
+  }) => {
+    const kindLabel = target.kind === "category" ? "หมวดหมู่" : "ประกาศ";
+    await confirm({
+      variant: "danger",
+      title: `ยืนยันการลบ${kindLabel}`,
+      description: `ต้องการลบ${kindLabel} "${target.label}" ออกจากระบบใช่หรือไม่?`,
+      confirmLabel: "ยืนยันการลบ",
+      cancelLabel: "ยกเลิก",
+      onConfirm: async () => {
+        try {
+          if (target.kind === "category") {
+            await api.delete(`/api/admin/categories/${target.id}`);
+            setCategories((prev) => prev.filter((c) => c.id !== target.id));
+          } else {
+            await api.delete(`/api/admin/announcements/${target.id}`);
+            setAnnouncements((prev) => prev.filter((a) => a.id !== target.id));
+          }
+          showToast("success", `ลบ "${target.label}" เรียบร้อยแล้ว`);
+        } catch (err) {
+          showToast("error", extractApiError(err, "ไม่สามารถลบข้อมูลได้"));
+          throw err;
+        }
+      },
+    });
   };
 
   const handleExportBackup = async () => {
@@ -459,7 +463,7 @@ export default function AdminSettingsPage() {
                         <button
                           type="button"
                           onClick={() =>
-                            setDeleteTarget({
+                            requestDelete({
                               kind: "category",
                               id: cat.id,
                               label: cat.name,
@@ -569,7 +573,7 @@ export default function AdminSettingsPage() {
                       <button
                         type="button"
                         onClick={() =>
-                          setDeleteTarget({
+                          requestDelete({
                             kind: "announcement",
                             id: ann.id,
                             label: ann.title,
@@ -1005,38 +1009,6 @@ export default function AdminSettingsPage() {
                 </button>
               </div>
             </form>
-          </div>
-        </div>
-      )}
-
-      {/* Delete Confirmation Modal */}
-      {deleteTarget && (
-        <div className="fixed inset-0 z-[1150] bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-md w-full p-5 space-y-4">
-            <h3 className="font-heading text-base font-bold text-[#BE123C]">
-              ยืนยันการลบข้อมูล
-            </h3>
-            <p className="text-sm text-slate-600">
-              คุณต้องการลบ <strong>{deleteTarget.label}</strong> ใช่หรือไม่?
-            </p>
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setDeleteTarget(null)}
-                className="min-h-[40px] px-4 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 cursor-pointer"
-              >
-                ยกเลิก
-              </button>
-              <button
-                type="button"
-                onClick={handleConfirmDelete}
-                disabled={isDeleting}
-                className="min-h-[40px] px-4 rounded-xl bg-[#BE123C] hover:bg-rose-800 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-              >
-                {isDeleting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                <span>ยืนยันลบ</span>
-              </button>
-            </div>
           </div>
         </div>
       )}

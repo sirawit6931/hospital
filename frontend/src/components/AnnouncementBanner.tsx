@@ -14,6 +14,7 @@ import type { Announcement } from "@/lib/api";
 interface AnnouncementBannerProps {
   announcements: Announcement[];
   compact?: boolean;
+  floating?: boolean;
 }
 
 function isAnnouncementActiveNow(item: Announcement): boolean {
@@ -27,6 +28,7 @@ function isAnnouncementActiveNow(item: Announcement): boolean {
 export default function AnnouncementBanner({
   announcements,
   compact = false,
+  floating = false,
 }: AnnouncementBannerProps) {
   const [dismissedIds, setDismissedIds] = useState<Set<number>>(new Set());
   const [currentIdx, setCurrentIdx] = useState(0);
@@ -81,9 +83,13 @@ export default function AnnouncementBanner({
     <div
       role="status"
       aria-live="polite"
-      className={`shrink-0 border-b ${palette.wrap} ${
-        compact ? "px-3 py-2" : "px-4 py-2.5"
-      }`}
+      className={
+        floating
+          ? "rounded-2xl bg-white/94 backdrop-blur-xl border border-black/[0.08] shadow-[0_4px_18px_rgba(15,23,42,0.10)] px-3 py-2.5 text-[#0F172A]"
+          : `shrink-0 border-b ${palette.wrap} ${
+              compact ? "px-3 py-2" : "px-4 py-2.5"
+            }`
+      }
     >
       <div className="flex items-start gap-2.5">
         <div

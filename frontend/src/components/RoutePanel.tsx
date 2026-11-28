@@ -354,7 +354,7 @@ export default function RoutePanel({
                 <button
                   type="button"
                   onClick={onEndNavigation}
-                  className="w-full min-h-[48px] px-4 rounded-xl bg-[#BE123C] hover:bg-rose-800 text-white text-sm font-bold flex items-center justify-center gap-2 shadow-sm transition-colors cursor-pointer"
+                  className="w-full h-11 px-4 rounded-full bg-[#DC2626] hover:bg-red-700 text-white text-sm font-bold flex items-center justify-center gap-2 shadow-sm transition-colors cursor-pointer"
                 >
                   <X className="w-4 h-4" />
                   <span>สิ้นสุดการนำทาง</span>
@@ -363,7 +363,7 @@ export default function RoutePanel({
                 <button
                   type="button"
                   onClick={onStartNavigation}
-                  className="w-full min-h-[48px] px-4 rounded-xl bg-[#0F766E] hover:bg-[#115E59] text-white text-sm font-bold flex items-center justify-center gap-2 shadow-sm transition-colors cursor-pointer"
+                  className="w-full h-11 px-4 rounded-full bg-[#0F766E] hover:bg-[#115E59] text-white text-sm font-bold flex items-center justify-center gap-2 shadow-[0_4px_14px_rgba(15,118,110,0.28)] transition-colors cursor-pointer"
                 >
                   <Navigation className="w-4 h-4" />
                   <span>เริ่มนำทาง</span>

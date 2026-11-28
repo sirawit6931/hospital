@@ -13,6 +13,7 @@ import {
   Popup,
   TileLayer,
   Tooltip,
+  ZoomControl,
   useMap,
   useMapEvents,
 } from "react-leaflet";
@@ -45,19 +46,13 @@ import {
 import type { MapViewMode, SakonHospital3DDataset } from "@/lib/hospital3d";
 import type { ActiveNavigationProgress } from "@/lib/navigation";
 import ActiveNavigationOverlay from "@/components/ActiveNavigationOverlay";
+import CampusInverseMask, { HOSPITAL_TILE_BOUNDS } from "./CampusInverseMask";
 
 // Tight pan/zoom bounds closely fitted around Sakon Nakhon Hospital (way/494975554: lat 17.1610..17.1652, lng 104.1556..104.1603)
 const HOSPITAL_CAMPUS_CENTER: [number, number] = [17.1633, 104.1581];
 const HOSPITAL_MAX_BOUNDS: [[number, number], [number, number]] = [
   [17.1606, 104.1551],
   [17.1656, 104.1609],
-];
-// Full-world outer ring so the 100% opaque inverse mask completely hides all tiles outside the hospital at any zoom/screen size
-const OUTSIDE_MASK_RING: [number, number][] = [
-  [-90, -180],
-  [-90, 180],
-  [90, 180],
-  [90, -180],
 ];
 const CAMPUS_MASK_COLOR = "#E8EEF3";
 
@@ -90,6 +85,7 @@ interface PublicNavigationMapProps {
   mockGpsEnabled: boolean;
   isMockWalking: boolean;
   mockWalkProgress: number;
+  hasLeftPanelOpen?: boolean;
   onSelectBuilding: (building: MapNode) => void;
   onLocateMe: () => void;
   onChangeFollowUser: (follow: boolean) => void;
@@ -388,14 +384,16 @@ export default function PublicNavigationMap({
         className={`w-full h-full z-0 ${
           mockGpsEnabled ? "cursor-crosshair" : ""
         }`}
-        zoomControl={true}
+        zoomControl={false}
       >
+        <ZoomControl position="bottomright" />
         {/* Layer 1 (Bottom - tilePane z-index 200): Base Satellite / Street Tiles */}
         {isStreet ? (
           <TileLayer
             key="osm-street"
             url={OSM_STREET_URL}
             attribution={OSM_STREET_ATTRIBUTION}
+            bounds={HOSPITAL_TILE_BOUNDS}
             maxZoom={20}
             maxNativeZoom={19}
           />
@@ -404,6 +402,7 @@ export default function PublicNavigationMap({
             key="esri-satellite"
             url={ESRI_SATELLITE_URL}
             attribution={ESRI_SATELLITE_ATTRIBUTION}
+            bounds={HOSPITAL_TILE_BOUNDS}
             maxZoom={20}
             maxNativeZoom={18}
           />
@@ -428,23 +427,12 @@ export default function PublicNavigationMap({
         />
 
         {/* Layer 2 (Middle - z-index 350): 100% Opaque Inverse Mask hiding everything outside Sakon Nakhon Hospital */}
-        <Pane
-          name="campus-mask-pane"
-          style={{ zIndex: 350, pointerEvents: "none" }}
-        >
-          {campusRingLatLng && (
-            <Polygon
-              positions={[OUTSIDE_MASK_RING, campusRingLatLng]}
-              interactive={false}
-              pathOptions={{
-                stroke: false,
-                fillColor: CAMPUS_MASK_COLOR,
-                fillOpacity: 1,
-                fillRule: "evenodd",
-              }}
-            />
-          )}
-        </Pane>
+        <CampusInverseMask
+          paneName="campus-mask-pane"
+          campusRingLatLng={campusRingLatLng}
+          fillColor={CAMPUS_MASK_COLOR}
+          zIndex={350}
+        />
 
         {/* Layer 3 (Top Vectors - z-index 420): Campus Perimeter, Covered Walkways, Active Route & Mock Tether */}
         <Pane name="campus-vectors-pane" style={{ zIndex: 420 }}>
@@ -686,66 +674,93 @@ export default function PublicNavigationMap({
         />
       )}
 
-      {/* Top-Center Compact 1-Line Navigation Status Pill (hidden during Active Navigation) */}
-      {!isNavigating &&
-        (isAutoRerouting ||
-          (targetBuilding && routeData && distanceToTargetMeters !== null)) && (
-        <div className="absolute top-3 left-14 right-16 z-[400] flex justify-start sm:justify-center pointer-events-none">
-          {isAutoRerouting ? (
-            <div className="pointer-events-auto rounded-full bg-[#0F172A]/90 text-white px-3 py-1.5 shadow-sm text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap">
-              <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-400 shrink-0" />
-              <span>กำลังคำนวณเส้นทางใหม่...</span>
-            </div>
-          ) : (
-            <div className="pointer-events-auto rounded-full bg-white/95 backdrop-blur border border-slate-200 px-3 py-1.5 shadow-sm text-xs font-semibold text-[#0F172A] flex items-center gap-1.5 whitespace-nowrap max-w-full truncate">
-              <span
-                className={`w-2 h-2 rounded-full shrink-0 ${
-                  isSnappedToPath ? "bg-[#047857]" : "bg-[#0EA5E9]"
-                }`}
-              />
-              <span>
-                ห่างปลายทาง{" "}
-                {Math.max(0, Math.round(distanceToTargetMeters ?? 0))} ม.
-              </span>
-              {isSnappedToPath && (
-                <span className="hidden sm:inline text-[#047857] border-l border-slate-200 pl-1.5">
-                  เกาะเส้นทางแล้ว
-                </span>
-              )}
-            </div>
-          )}
+      {/* Auto-Rerouting Status Pill */}
+      {!isNavigating && isAutoRerouting && (
+        <div className="absolute top-[116px] md:top-16 left-1/2 -translate-x-1/2 z-[400] pointer-events-none">
+          <div className="pointer-events-auto rounded-full bg-[#0F172A]/90 backdrop-blur text-white px-3.5 py-1.5 shadow-md text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap">
+            <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-400 shrink-0" />
+            <span>กำลังคำนวณเส้นทางใหม่...</span>
+          </div>
         </div>
       )}
 
-      {/* Top-Right Collapsible Map Controls (shifts below Top Turn Banner during Active Navigation) */}
+      {/* Top-Right Apple Maps Style Frosted Glass Control Stack */}
       <div
         ref={controlsPopoverRef}
-        className={`absolute right-3 z-[410] flex flex-col items-end gap-2 ${
-          isNavigating ? "top-36 sm:top-32" : "top-3"
+        className={`absolute right-3 md:right-3.5 z-[410] flex flex-col items-end gap-2 ${
+          isNavigating ? "top-40 sm:top-36" : "top-[120px] md:top-3.5"
         }`}
       >
-        {/* 1) Layers & Display Settings Popover Trigger */}
-        <div className="relative">
+        <div className="relative rounded-2xl bg-white/92 backdrop-blur-xl border border-black/[0.08] shadow-[0_4px_18px_rgba(15,23,42,0.12)] divide-y divide-slate-200/70">
+          {/* 1) One-tap switch back to 3D Map */}
+          <button
+            type="button"
+            onClick={() => onChangeMapViewMode("3d")}
+            title="สลับเป็นแผนที่ 3D"
+            aria-label="สลับเป็นแผนที่ 3D"
+            className="w-10 h-10 rounded-t-2xl text-[12px] font-bold tracking-tight text-slate-700 hover:bg-slate-100/80 flex items-center justify-center transition-colors cursor-pointer"
+          >
+            3D
+          </button>
+
+          {/* 2) Layers & Display Settings Popover Trigger */}
           <button
             type="button"
             onClick={() => setControlsOpen((prev) => !prev)}
             title="ชั้นข้อมูลและการแสดงผล"
             aria-label="ชั้นข้อมูลและการแสดงผล"
             aria-expanded={controlsOpen}
-            className={`w-10 h-10 rounded-xl border shadow-sm flex items-center justify-center transition-colors cursor-pointer ${
+            className={`w-10 h-10 flex items-center justify-center transition-colors cursor-pointer ${
               controlsOpen || mockGpsEnabled
-                ? "bg-[#0F766E] border-[#0F766E] text-white"
-                : "bg-white/95 backdrop-blur border-slate-200 text-slate-700 hover:bg-slate-50"
+                ? "bg-teal-50 text-[#0F766E]"
+                : "text-slate-700 hover:bg-slate-100/80"
             }`}
           >
-            <Layers className="w-4 h-4" />
+            <Layers className="w-[18px] h-[18px]" />
+          </button>
+
+          {/* 3) Locate Me */}
+          <button
+            type="button"
+            onClick={onLocateMe}
+            title={
+              followUser && gpsAccuracyMeters !== null && gpsStatus === "ready"
+                ? `ตำแหน่งฉัน (±${gpsAccuracyMeters} ม.)`
+                : "ตำแหน่งฉัน"
+            }
+            aria-label="ตำแหน่งฉัน"
+            className={`w-10 h-10 flex items-center justify-center transition-colors cursor-pointer ${
+              followUser
+                ? "bg-teal-50 text-[#0F766E]"
+                : "text-slate-700 hover:bg-slate-100/80"
+            }`}
+          >
+            <LocateFixed className="w-[18px] h-[18px]" />
+          </button>
+
+          {/* 4) Heading-Up Mode */}
+          <button
+            type="button"
+            onClick={() => {
+              onToggleHeadingUp?.();
+              onChangeMapViewMode("3d");
+            }}
+            title="หมุนแผนที่ตามทิศ (3D)"
+            aria-label="หมุนแผนที่ตามทิศ"
+            className={`w-10 h-10 rounded-b-2xl flex items-center justify-center transition-colors cursor-pointer ${
+              headingUpMode && followUser
+                ? "bg-teal-50 text-[#0F766E]"
+                : "text-slate-700 hover:bg-slate-100/80"
+            }`}
+          >
+            <Compass className="w-[18px] h-[18px]" />
           </button>
 
           {controlsOpen && (
-            <div className="absolute top-0 right-12 w-64 rounded-2xl bg-white/98 backdrop-blur border border-slate-200 shadow-lg p-3 space-y-3">
+            <div className="absolute top-0 right-12 w-64 rounded-2xl bg-white/96 backdrop-blur-xl border border-black/[0.08] shadow-[0_12px_32px_rgba(15,23,42,0.16)] p-3 space-y-3">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-bold text-[#0F172A]">
-                  ชั้นข้อมูลและการแสดงผล
+                  รูปแบบแผนที่
                 </span>
                 <button
                   type="button"
@@ -758,7 +773,7 @@ export default function PublicNavigationMap({
               </div>
 
               {/* Map Mode Switcher */}
-              <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-slate-100">
+              <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-slate-100/90">
                 <button
                   type="button"
                   onClick={() => {
@@ -817,7 +832,7 @@ export default function PublicNavigationMap({
                   className="min-h-[36px] px-2.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center justify-center gap-1.5 cursor-pointer"
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
-                  <span>รีเซ็ตมุมกล้อง</span>
+                  <span>รีเซ็ตมุม</span>
                 </button>
 
                 <button
@@ -839,43 +854,6 @@ export default function PublicNavigationMap({
             </div>
           )}
         </div>
-
-        {/* 2) Locate Me (40x40px) */}
-        <button
-          type="button"
-          onClick={onLocateMe}
-          title={
-            followUser && gpsAccuracyMeters !== null && gpsStatus === "ready"
-              ? `ตำแหน่งฉัน (กำลังติดตาม GPS ±${gpsAccuracyMeters} ม.)`
-              : "ตำแหน่งฉัน"
-          }
-          aria-label="ตำแหน่งฉัน"
-          className={`w-10 h-10 rounded-xl border shadow-sm flex items-center justify-center transition-colors cursor-pointer ${
-            followUser
-              ? "bg-[#0F766E] border-[#0F766E] text-white"
-              : "bg-white/95 backdrop-blur border-slate-200 text-[#0F766E] hover:bg-teal-50"
-          }`}
-        >
-          <LocateFixed className="w-4 h-4" />
-        </button>
-
-        {/* 3) Heading-Up Mode (switches to 3D heading-up when toggled) */}
-        <button
-          type="button"
-          onClick={() => {
-            onToggleHeadingUp?.();
-            onChangeMapViewMode("3d");
-          }}
-          title="หมุนแผนที่ตามทิศ (โหมด 3D)"
-          aria-label="หมุนตามทิศ"
-          className={`w-10 h-10 rounded-xl border shadow-sm flex items-center justify-center transition-colors cursor-pointer ${
-            headingUpMode && followUser
-              ? "bg-[#0F766E] border-[#0F766E] text-white"
-              : "bg-white/95 backdrop-blur border-slate-200 text-slate-700 hover:bg-slate-50"
-          }`}
-        >
-          <Compass className="w-4 h-4" />
-        </button>
       </div>
 
       {/* Floating Mock GPS Simulator Bar (appears when Mock GPS mode is ON) */}
@@ -952,14 +930,14 @@ export default function PublicNavigationMap({
         </div>
       )}
 
-      {/* Bottom-Left Collapsible Legend Button ("คำอธิบายสี") — hidden during Active Navigation */}
+      {/* Bottom-Right Collapsible Legend Button (Desktop only; keeps mobile bottom sheet uncluttered) */}
       {!isNavigating && (
       <div
         ref={legendPopoverRef}
-        className="absolute bottom-32 md:bottom-4 left-3 md:left-4 z-[400]"
+        className="hidden md:flex flex-col items-end absolute bottom-4 right-16 z-[400]"
       >
         {legendOpen && (
-          <div className="mb-2 w-60 rounded-2xl bg-white/98 backdrop-blur border border-slate-200 shadow-lg p-3 space-y-2 text-xs font-semibold text-slate-700">
+          <div className="mb-2 w-60 rounded-2xl bg-white/96 backdrop-blur-xl border border-black/[0.08] shadow-[0_12px_32px_rgba(15,23,42,0.16)] p-3 space-y-2 text-xs font-semibold text-slate-700">
             <div className="flex items-center justify-between pb-1 border-b border-slate-100">
               <span className="text-[#0F172A] font-bold">คำอธิบายสีแผนที่</span>
               <button

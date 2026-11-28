@@ -2,6 +2,8 @@
 
 import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
+import { useConfirm } from "@/components/providers/ConfirmDialogProvider";
+import { useUnsavedGuard } from "@/components/providers/UnsavedChangesProvider";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Building2,
@@ -94,6 +96,7 @@ interface OfflineDraftState {
 
 export default function AdminSurveyPage() {
   const router = useRouter();
+  const confirm = useConfirm();
   const [authChecked, setAuthChecked] = useState(false);
   const [mapViewMode, setMapViewMode] = useState<MapViewMode>("3d");
 
@@ -594,7 +597,19 @@ export default function AdminSurveyPage() {
     }
   };
 
-  const handleDiscardCurrentTrack = () => {
+  const handleDiscardCurrentTrack = async () => {
+    const ok = await confirm({
+      variant: "danger",
+      title: "ยืนยันการยกเลิกและทิ้งรอยเดิน GPS",
+      description:
+        trackPoints.length > 0
+          ? `ต้องการยกเลิกและทิ้งรอยเดินที่กำลังบันทึกอยู่ (${trackPoints.length} จุดพิกัด) ใช่หรือไม่? ข้อมูลที่เดินเก็บไว้จะถูกลบออกทั้งหมด`
+          : "ต้องการยกเลิกการอัดรอยเดิน GPS ปัจจุบันใช่หรือไม่?",
+      confirmLabel: "ทิ้งรอยเดินนี้",
+      cancelLabel: "เก็บไว้ต่อ",
+    });
+    if (!ok) return;
+
     setRecordState("idle");
     setTrackPoints([]);
     setQuickWaypoints([]);
@@ -898,25 +913,60 @@ export default function AdminSurveyPage() {
     }
   };
 
+  // Guard browser tab close/refresh and Admin Sidebar navigation while recording/paused or holding unsaved GPS track points
+  useUnsavedGuard("admin-survey-recording", {
+    isDirty: recordState !== "idle" || trackPoints.length > 0,
+    title: "กำลังบันทึกรอยเดิน GPS ค้างอยู่",
+    description:
+      recordState === "recording"
+        ? "ระบบกำลังอัดพิกัด GPS อยู่ หากเปลี่ยนหน้าหรือปิดแท็บตอนนี้ การอัดจะหยุดลงทันที ต้องการออกใช่หรือไม่?"
+        : `มีรอยเดิน GPS ที่ยังไม่ได้บันทึกขึ้นระบบ (${trackPoints.length} จุดพิกัด) ต้องการออกจากหน้านี้ใช่หรือไม่?`,
+    confirmLabel: "ออกจากหน้านี้",
+    cancelLabel: "อยู่หน้านี้ต่อ",
+  });
+
   const handleDeletePinnedNode = async (node: MapNode) => {
-    try {
-      await api.delete(`/api/admin/nodes/${node.id}`);
-      setPinnedNodes((prev) => prev.filter((n) => n.id !== node.id));
-      notify("success", `ลบ "${node.name || `จุด #${node.id}`}" แล้ว`);
-    } catch (err) {
-      notify("error", extractApiError(err, "ลบจุดไม่สำเร็จ"));
-    }
+    const label = node.name || `จุด #${node.id}`;
+    await confirm({
+      variant: "danger",
+      title: "ยืนยันการลบจุดที่ปักไว้",
+      description: `ต้องการลบ "${label}" ออกจากแผนที่ใช่หรือไม่?`,
+      confirmLabel: "ยืนยันการลบ",
+      cancelLabel: "ยกเลิก",
+      onConfirm: async () => {
+        try {
+          await api.delete(`/api/admin/nodes/${node.id}`);
+          setPinnedNodes((prev) => prev.filter((n) => n.id !== node.id));
+          notify("success", `ลบ "${label}" แล้ว`);
+        } catch (err) {
+          notify("error", extractApiError(err, "ลบจุดไม่สำเร็จ"));
+          throw err;
+        }
+      },
+    });
   };
 
   const handleDeleteSavedTrack = async (id: number) => {
-    try {
-      await api.delete(`/api/admin/surveys/${id}`);
-      setSavedSurveys((prev) => prev.filter((s) => s.id !== id));
-      if (previewTrack?.id === id) setPreviewTrack(null);
-      notify("success", "ลบรอยเดินสำรวจแล้ว");
-    } catch (err) {
-      notify("error", extractApiError(err, "ลบรอยเดินไม่สำเร็จ"));
-    }
+    const target = savedSurveys.find((s) => s.id === id);
+    const label = target?.name || `รอยเดิน #${id}`;
+    await confirm({
+      variant: "danger",
+      title: "ยืนยันการลบรอยเดินสำรวจ",
+      description: `ต้องการลบรอยเดิน "${label}" ออกจากระบบถาวรใช่หรือไม่?`,
+      confirmLabel: "ลบรอยเดิน",
+      cancelLabel: "ยกเลิก",
+      onConfirm: async () => {
+        try {
+          await api.delete(`/api/admin/surveys/${id}`);
+          setSavedSurveys((prev) => prev.filter((s) => s.id !== id));
+          if (previewTrack?.id === id) setPreviewTrack(null);
+          notify("success", "ลบรอยเดินสำรวจแล้ว");
+        } catch (err) {
+          notify("error", extractApiError(err, "ลบรอยเดินไม่สำเร็จ"));
+          throw err;
+        }
+      },
+    });
   };
 
   if (!authChecked) {

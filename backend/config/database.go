@@ -737,6 +737,157 @@ func MigrateAndSeedAdminTables() error {
 		log.Printf("Warning: failed to backfill building metadata: %v", err)
 	}
 
+	// 8. Apply latest hospital building name updates, department relocations to ตึก 10 ชั้น (ตึกร่มเย็น), and public notice
+	if err := applyLatestHospitalRelocations(); err != nil {
+		log.Printf("Warning: failed to apply hospital relocations: %v", err)
+	}
+
+	return nil
+}
+
+// applyLatestHospitalRelocations idempotently:
+// 1. Ensures "อาคารรังสีรักษา" name is clean and "อาคารศูนย์แพทยศาสตรศึกษาชั้นคลินิก โรงพยาบาลสกลนคร" exists.
+// 2. Relocates departments & keywords from "อาคารผู้ป่วย ตา หู คอ จมูก / ผู้ป่วยหนักศัลยกรรม" and
+//    "อาคารผู้ป่วยกุมารเวชกรรม 1, 2" to "ตึก 10 ชั้น (ตึกร่มเย็น)", marking old buildings as relocated.
+// 3. Ensures an active announcement informs visitors of the relocation.
+func applyLatestHospitalRelocations() error {
+	// 1. Clean "อาคารรังสีรักษา" name (keep MRI in keywords)
+	_ = DB.Exec(`
+		UPDATE map_nodes
+		SET name = 'อาคารรังสีรักษา'
+		WHERE is_building = true AND name = 'อาคารรังสีรักษา / ศูนย์ MRI'
+	`).Error
+
+	// Resolve category IDs for support / specialty
+	var supportCat models.Category
+	_ = DB.Where("slug = ?", "support").First(&supportCat).Error
+	var supportCatID *uint
+	if supportCat.ID > 0 {
+		idCopy := supportCat.ID
+		supportCatID = &idCopy
+	}
+
+	// Process each map version independently
+	var versions []models.MapVersion
+	if err := DB.Order("id ASC").Find(&versions).Error; err != nil {
+		return err
+	}
+
+	for _, ver := range versions {
+		// 1b. Ensure "อาคารศูนย์แพทยศาสตรศึกษาชั้นคลินิก โรงพยาบาลสกลนคร" exists in this version
+		var medEdCount int64
+		DB.Model(&models.MapNode{}).
+			Where("version_id = ? AND name ILIKE ?", ver.ID, "%ศูนย์แพทยศาสตรศึกษา%").
+			Count(&medEdCount)
+		if medEdCount == 0 {
+			_ = DB.Exec(`
+				INSERT INTO map_nodes (version_id, name, is_building, building_code, badge_label, floor_range, service_status, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, geom)
+				VALUES (?, ?, true, 'BLD-MED', 'ศูนย์แพทย์ฯ', '1 - 4', 'open', ?, ?, ?, '', '[]'::jsonb, ?, ?, ST_SetSRID(ST_MakePoint(?, ?), 4326))
+			`,
+				ver.ID,
+				"อาคารศูนย์แพทยศาสตรศึกษาชั้นคลินิก โรงพยาบาลสกลนคร",
+				supportCatID,
+				"ศูนย์แพทยศาสตรศึกษาชั้นคลินิก, ศูนย์แพทย์, นักศึกษาแพทย์, ห้องประชุม, ฝั่งสระหนองจอก",
+				"ตั้งอยู่ฝั่งทิศตะวันตกเฉียงเหนือ ติดสระหนองจอกและลานจอดรถฝั่งซ้าย",
+				17.16483,
+				104.15584,
+				104.15584,
+				17.16483,
+			).Error
+		}
+
+		// 2. Find target "ตึก 10 ชั้น (ตึกร่มเย็น)" in this version
+		var romyen models.MapNode
+		if err := DB.Where("version_id = ? AND is_building = true AND (name ILIKE ? OR name ILIKE ?)", ver.ID, "%ร่มเย็น%", "%10 ชั้น%").
+			Order("id ASC").First(&romyen).Error; err != nil || romyen.ID == 0 {
+			continue
+		}
+
+		// Find the 2 old buildings in this version
+		var oldBuildings []models.MapNode
+		DB.Where("version_id = ? AND is_building = true AND (name ILIKE ? OR name ILIKE ? OR name ILIKE ?)",
+			ver.ID, "%ตา หู คอ จมูก%", "%ผู้ป่วยหนักศัลยกรรม%", "%กุมารเวชกรรม 1%").
+			Order("id ASC").Find(&oldBuildings)
+
+		for _, oldB := range oldBuildings {
+			if oldB.ID == romyen.ID {
+				continue
+			}
+			// Move any existing departments from old building to ตึก 10 ชั้น (ตึกร่มเย็น)
+			_ = DB.Model(&models.Department{}).
+				Where("node_id = ?", oldB.ID).
+				Update("node_id", romyen.ID).Error
+
+			// Mark old building as relocated so patients don't walk to the old building
+			_ = DB.Exec(`
+				UPDATE map_nodes
+				SET service_status = 'maintenance',
+				    indoor_guide = 'ย้ายบริการไปที่ ตึก 10 ชั้น (ตึกร่มเย็น)',
+				    keywords = 'ย้ายบริการไปที่ ตึก 10 ชั้น (ตึกร่มเย็น)'
+				WHERE id = ?
+			`, oldB.ID).Error
+		}
+
+		// Ensure relocated departments exist on ตึก 10 ชั้น (ตึกร่มเย็น)
+		relocatedDepts := []struct {
+			Name     string
+			Floor    string
+			Hours    string
+			Keywords string
+		}{
+			{"หอผู้ป่วย ตา หู คอ จมูก (ENT)", "ชั้น 6", "ตลอด 24 ชั่วโมง", "ตา, หู คอ จมูก, ENT, จักษุ, ย้ายจากอาคารเดิม"},
+			{"หอผู้ป่วยหนักศัลยกรรม (SICU)", "ชั้น 3", "ตลอด 24 ชั่วโมง", "ผู้ป่วยหนักศัลยกรรม, SICU, ไอซียูศัลยกรรม"},
+			{"หอผู้ป่วยกุมารเวชกรรม 1, 2", "ชั้น 4-5", "ตลอด 24 ชั่วโมง", "กุมารเวชกรรม 1, กุมารเวชกรรม 2, หอผู้ป่วยเด็ก, เด็ก"},
+		}
+		for _, rd := range relocatedDepts {
+			var cnt int64
+			DB.Model(&models.Department{}).
+				Where("node_id = ? AND name = ?", romyen.ID, rd.Name).
+				Count(&cnt)
+			if cnt == 0 {
+				_ = DB.Create(&models.Department{
+					NodeID:         romyen.ID,
+					Name:           rd.Name,
+					Floor:          rd.Floor,
+					OperatingHours: rd.Hours,
+					Phone:          "042-176-000",
+					Keywords:       rd.Keywords,
+				}).Error
+			}
+		}
+
+		// Merge relocated keywords into ตึก 10 ชั้น (ตึกร่มเย็น)
+		extraKWs := []string{"ตา", "หู คอ จมูก", "ENT", "ผู้ป่วยหนักศัลยกรรม", "SICU", "กุมารเวชกรรม 1", "กุมารเวชกรรม 2"}
+		nextKW := romyen.Keywords
+		changedKW := false
+		for _, kw := range extraKWs {
+			if !strings.Contains(strings.ToLower(nextKW), strings.ToLower(kw)) {
+				if strings.TrimSpace(nextKW) == "" {
+					nextKW = kw
+				} else {
+					nextKW = nextKW + ", " + kw
+				}
+				changedKW = true
+			}
+		}
+		if changedKW {
+			_ = DB.Exec(`UPDATE map_nodes SET keywords = ? WHERE id = ?`, nextKW, romyen.ID).Error
+		}
+	}
+
+	// 3. Ensure active announcement informing visitors about the relocation
+	const relocationTitle = "แจ้งย้ายแผนกไปยัง ตึก 10 ชั้น (ตึกร่มเย็น)"
+	var annCnt int64
+	DB.Model(&models.Announcement{}).Where("title = ?", relocationTitle).Count(&annCnt)
+	if annCnt == 0 {
+		_ = DB.Create(&models.Announcement{
+			Title:    relocationTitle,
+			Message:  "แผนกจากอาคารผู้ป่วย ตา หู คอ จมูก / ผู้ป่วยหนักศัลยกรรม และอาคารผู้ป่วยกุมารเวชกรรม 1, 2 ย้ายไปให้บริการที่ ตึก 10 ชั้น (ตึกร่มเย็น) แล้ว",
+			Level:    "info",
+			IsActive: true,
+		}).Error
+	}
+
 	return nil
 }
 

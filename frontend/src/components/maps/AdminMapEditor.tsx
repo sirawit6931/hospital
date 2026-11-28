@@ -6,7 +6,6 @@ import L from "leaflet";
 import {
   MapContainer,
   Marker,
-  Pane,
   Polygon,
   Polyline,
   TileLayer,
@@ -34,17 +33,12 @@ import {
   OSM_STREET_URL,
 } from "@/lib/hospital";
 import type { MapViewMode, SakonHospital3DDataset } from "@/lib/hospital3d";
+import CampusInverseMask, { HOSPITAL_TILE_BOUNDS } from "./CampusInverseMask";
 
 const HOSPITAL_CAMPUS_CENTER: [number, number] = [17.1633, 104.1581];
 const HOSPITAL_MAX_BOUNDS: [[number, number], [number, number]] = [
   [17.1606, 104.1551],
   [17.1656, 104.1609],
-];
-const OUTSIDE_MASK_RING: [number, number][] = [
-  [-90, -180],
-  [-90, 180],
-  [90, 180],
-  [90, -180],
 ];
 const CAMPUS_MASK_COLOR = "#E8EEF3";
 
@@ -256,6 +250,7 @@ export default function AdminMapEditor({
             key="admin-osm"
             url={OSM_STREET_URL}
             attribution={OSM_STREET_ATTRIBUTION}
+            bounds={HOSPITAL_TILE_BOUNDS}
             maxZoom={20}
             maxNativeZoom={19}
           />
@@ -264,29 +259,19 @@ export default function AdminMapEditor({
             key="admin-esri"
             url={ESRI_SATELLITE_URL}
             attribution={ESRI_SATELLITE_ATTRIBUTION}
+            bounds={HOSPITAL_TILE_BOUNDS}
             maxZoom={20}
             maxNativeZoom={18}
           />
         )}
 
         {/* 100% Opaque Inverse Mask hiding everything outside Sakon Nakhon Hospital */}
-        <Pane
-          name="admin-campus-mask-pane"
-          style={{ zIndex: 350, pointerEvents: "none" }}
-        >
-          {campusRingLatLng && (
-            <Polygon
-              positions={[OUTSIDE_MASK_RING, campusRingLatLng]}
-              interactive={false}
-              pathOptions={{
-                stroke: false,
-                fillColor: CAMPUS_MASK_COLOR,
-                fillOpacity: 1,
-                fillRule: "evenodd",
-              }}
-            />
-          )}
-        </Pane>
+        <CampusInverseMask
+          paneName="admin-campus-mask-pane"
+          campusRingLatLng={campusRingLatLng}
+          fillColor={CAMPUS_MASK_COLOR}
+          zIndex={350}
+        />
 
         {campusRingLatLng && (
           <Polygon

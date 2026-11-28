@@ -18,6 +18,8 @@ import {
   X,
 } from "lucide-react";
 import { api, type AdminMeResponse } from "@/lib/api";
+import { useConfirm } from "@/components/providers/ConfirmDialogProvider";
+import { useUnsavedChanges } from "@/components/providers/UnsavedChangesProvider";
 
 const IDLE_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes
 
@@ -77,6 +79,8 @@ export default function AdminLayout({
 }) {
   const pathname = usePathname();
   const router = useRouter();
+  const confirm = useConfirm();
+  const { hasUnsavedChanges, confirmLeaveIfDirty } = useUnsavedChanges();
   const isLoginPage = pathname === "/admin/login";
 
   const [authChecked, setAuthChecked] = useState(isLoginPage);
@@ -87,7 +91,7 @@ export default function AdminLayout({
   const lastActivityRef = useRef<number>(Date.now());
   const isSurveyRecordingRef = useRef<boolean>(false);
 
-  const handleLogout = useCallback(async () => {
+  const performLogout = useCallback(async () => {
     try {
       await api.post("/api/admin/logout");
     } catch {
@@ -95,6 +99,31 @@ export default function AdminLayout({
     }
     router.replace("/admin/login");
   }, [router]);
+
+  const handleLogoutClick = useCallback(async () => {
+    await confirm({
+      variant: "warning",
+      title: "ยืนยันการออกจากระบบ",
+      description: hasUnsavedChanges
+        ? "ขณะนี้มีข้อมูลที่ยังไม่ได้บันทึก หากออกจากระบบข้อมูลที่ทำค้างไว้จะสูญหาย ต้องการออกจากระบบผู้ดูแลใช่หรือไม่?"
+        : "ต้องการออกจากระบบผู้ดูแลโรงพยาบาลสกลนครใช่หรือไม่?",
+      confirmLabel: "ออกจากระบบ",
+      cancelLabel: "ยกเลิก",
+      onConfirm: performLogout,
+    });
+  }, [confirm, hasUnsavedChanges, performLogout]);
+
+  const handleGuardedNavigate = useCallback(
+    async (e: React.MouseEvent, href: string) => {
+      if (href === pathname) return;
+      e.preventDefault();
+      const canLeave = await confirmLeaveIfDirty();
+      if (!canLeave) return;
+      setMobileMenuOpen(false);
+      router.push(href);
+    },
+    [pathname, confirmLeaveIfDirty, router]
+  );
 
   // Verify HttpOnly session cookie via GET /api/admin/me whenever entering /admin zone
   useEffect(() => {
@@ -168,7 +197,7 @@ export default function AdminLayout({
         return;
       }
       if (Date.now() - lastActivityRef.current >= IDLE_TIMEOUT_MS) {
-        handleLogout();
+        performLogout();
       }
     }, 30000);
 
@@ -176,7 +205,7 @@ export default function AdminLayout({
       events.forEach((evt) => window.removeEventListener(evt, markActivity));
       clearInterval(interval);
     };
-  }, [isLoginPage, authChecked, handleLogout]);
+  }, [isLoginPage, authChecked, performLogout]);
 
   useEffect(() => {
     setMobileMenuOpen(false);
@@ -244,6 +273,7 @@ export default function AdminLayout({
           <Link
             key={item.href}
             href={item.href}
+            onClick={(e) => handleGuardedNavigate(e, item.href)}
             title={collapsed ? item.label : undefined}
             className={`min-h-[44px] px-3 rounded-xl flex items-center gap-3 text-sm font-semibold transition-colors ${active
                 ? "bg-[#0F766E] text-white shadow-xs"
@@ -269,6 +299,7 @@ export default function AdminLayout({
           <div className="shrink-0 h-16 px-3 border-b border-slate-200 flex items-center justify-between gap-2">
             <Link
               href="/admin"
+              onClick={(e) => handleGuardedNavigate(e, "/admin")}
               className={`flex items-center gap-2.5 min-w-0 ${sidebarCollapsed ? "justify-center w-full" : ""
                 }`}
             >
@@ -334,7 +365,7 @@ export default function AdminLayout({
 
             <button
               type="button"
-              onClick={handleLogout}
+              onClick={handleLogoutClick}
               title={sidebarCollapsed ? "ออกจากระบบ" : undefined}
               className={`w-full min-h-[40px] px-3 rounded-xl border border-rose-200 bg-[#FFE4E6]/60 hover:bg-[#FFE4E6] text-xs font-bold text-[#BE123C] flex items-center gap-2.5 transition-colors cursor-pointer ${sidebarCollapsed ? "justify-center px-0" : ""
                 }`}
@@ -423,7 +454,7 @@ export default function AdminLayout({
               </a>
               <button
                 type="button"
-                onClick={handleLogout}
+                onClick={handleLogoutClick}
                 className="w-full min-h-[42px] px-3 rounded-xl border border-rose-200 bg-[#FFE4E6]/70 text-xs font-bold text-[#BE123C] flex items-center gap-2 cursor-pointer"
               >
                 <LogOut className="w-4 h-4" />
@@ -452,6 +483,7 @@ export default function AdminLayout({
               <Link
                 key={item.href}
                 href={item.href}
+                onClick={(e) => handleGuardedNavigate(e, item.href)}
                 className={`min-h-[50px] rounded-xl flex flex-col items-center justify-center gap-0.5 text-[11px] font-bold transition-colors ${active
                     ? "bg-[#CCFBF1] text-[#0F766E]"
                     : "text-slate-600 hover:bg-slate-50"

@@ -3,6 +3,8 @@
 import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
+import { useConfirm } from "@/components/providers/ConfirmDialogProvider";
+import { useUnsavedGuard } from "@/components/providers/UnsavedChangesProvider";
 import {
   Accessibility,
   AlertTriangle,
@@ -132,6 +134,7 @@ type MapUndoAction =
 
 export default function AdminMapPage() {
   const router = useRouter();
+  const confirm = useConfirm();
   const [authChecked, setAuthChecked] = useState(false);
   const [mapViewMode, setMapViewMode] = useState<MapViewMode>("3d");
 
@@ -161,8 +164,6 @@ export default function AdminMapPage() {
     description: string;
     is_live: boolean;
   } | null>(null);
-  const [publishConfirmVersion, setPublishConfirmVersion] =
-    useState<MapVersion | null>(null);
   const [liveWarningDismissed, setLiveWarningDismissed] = useState(false);
 
   // Full-Viewport UI & Floating Popover state
@@ -372,12 +373,33 @@ export default function AdminMapPage() {
     return () => window.removeEventListener("admin-sidebar-state", onState);
   }, []);
 
+  // Guard browser refresh/close and Admin Sidebar navigation when 3D model has unsaved edits
+  useUnsavedGuard("admin-map-3d", {
+    isDirty: hasUnsaved3D,
+    title: "ยังไม่ได้บันทึกการแก้ไขโมเดล 3D",
+    description:
+      "มีการปรับแต่งหรือเพิ่มบล็อก 3D ค้างไว้ หากออกจากหน้านี้โดยไม่กด 'บันทึก 3D' การเปลี่ยนแปลงทั้งหมดจะสูญหาย",
+    confirmLabel: "ออกโดยไม่บันทึก",
+    cancelLabel: "อยู่ต่อเพื่อบันทึก",
+  });
+
   const handleToggleFullscreen = () => {
     window.dispatchEvent(new Event("admin-sidebar-toggle"));
   };
 
   const handleSwitchVersion = async (nextVersionId: number) => {
     if (nextVersionId === activeVersionId) return;
+    if (hasUnsaved3D) {
+      const ok = await confirm({
+        variant: "warning",
+        title: "ยังไม่ได้บันทึกการแก้ไขโมเดล 3D",
+        description:
+          "มีการปรับแต่งโมเดล 3D ค้างไว้ในเวอร์ชันปัจจุบัน หากสลับเวอร์ชันตอนนี้การแก้ไขที่ยังไม่บันทึกจะหายไป ต้องการสลับเวอร์ชันใช่หรือไม่?",
+        confirmLabel: "สลับเวอร์ชันโดยไม่บันทึก",
+        cancelLabel: "ยกเลิก",
+      });
+      if (!ok) return;
+    }
     setActiveVersionId(nextVersionId);
     setLiveWarningDismissed(false);
     await loadVersionData(nextVersionId);
@@ -432,22 +454,33 @@ export default function AdminMapPage() {
   };
 
   const handleClearVersionPaths = async (versionId: number) => {
-    setIsVersionBusy(true);
-    try {
-      await api.post(`/api/admin/map-versions/${versionId}/clear-paths`);
-      setEditVersionModal(null);
-      setDraftPathPoints([]);
-      await loadVersionsAndMap(versionId);
-      setMode("draw_path");
-      showToast(
-        "success",
-        "ล้างเส้นทางและจุดทางแยกเดิมแล้ว (ข้อมูลตึกสีเขียวอยู่ครบทั้งหมด)"
-      );
-    } catch (err) {
-      showToast("error", extractApiError(err, "ไม่สามารถล้างเส้นทางเดิมได้"));
-    } finally {
-      setIsVersionBusy(false);
-    }
+    const ver = versions.find((v) => v.id === versionId);
+    await confirm({
+      variant: "danger",
+      title: "ยืนยันการล้างเส้นทางเดิมทั้งหมด",
+      description: `ต้องการล้างเส้นทางและจุดทางแยกสีน้ำเงินทั้งหมดใน "${ver?.name || `เวอร์ชัน #${versionId}`}" ใช่หรือไม่? (ข้อมูลอาคารสีเขียวจะยังคงอยู่ครบทั้งหมด)`,
+      confirmLabel: "ล้างเส้นทางเดิม",
+      cancelLabel: "ยกเลิก",
+      onConfirm: async () => {
+        setIsVersionBusy(true);
+        try {
+          await api.post(`/api/admin/map-versions/${versionId}/clear-paths`);
+          setEditVersionModal(null);
+          setDraftPathPoints([]);
+          await loadVersionsAndMap(versionId);
+          setMode("draw_path");
+          showToast(
+            "success",
+            "ล้างเส้นทางและจุดทางแยกเดิมแล้ว (ข้อมูลตึกสีเขียวอยู่ครบทั้งหมด)"
+          );
+        } catch (err) {
+          showToast("error", extractApiError(err, "ไม่สามารถล้างเส้นทางเดิมได้"));
+          throw err;
+        } finally {
+          setIsVersionBusy(false);
+        }
+      },
+    });
   };
 
   const pushMapUndo = useCallback((action: MapUndoAction) => {
@@ -555,40 +588,59 @@ export default function AdminMapPage() {
   };
 
   const handleDeleteDraftVersion = async (versionId: number) => {
-    setIsVersionBusy(true);
-    try {
-      await api.delete(`/api/admin/map-versions/${versionId}`);
-      setEditVersionModal(null);
-      await loadVersionsAndMap(null);
-      showToast("success", "ลบเวอร์ชันฉบับร่างเรียบร้อยแล้ว");
-    } catch (err) {
-      showToast("error", extractApiError(err, "ไม่สามารถลบเวอร์ชันแผนที่ได้"));
-    } finally {
-      setIsVersionBusy(false);
-    }
+    const ver = versions.find((v) => v.id === versionId);
+    await confirm({
+      variant: "danger",
+      title: "ยืนยันการลบเวอร์ชันฉบับร่าง",
+      description: `ต้องการลบเวอร์ชันฉบับร่าง "${ver?.name || `#${versionId}`}" ออกจากระบบถาวรใช่หรือไม่? การกระทำนี้ไม่สามารถย้อนกลับได้`,
+      confirmLabel: "ลบฉบับร่าง",
+      cancelLabel: "ยกเลิก",
+      onConfirm: async () => {
+        setIsVersionBusy(true);
+        try {
+          await api.delete(`/api/admin/map-versions/${versionId}`);
+          setEditVersionModal(null);
+          await loadVersionsAndMap(null);
+          showToast("success", "ลบเวอร์ชันฉบับร่างเรียบร้อยแล้ว");
+        } catch (err) {
+          showToast("error", extractApiError(err, "ไม่สามารถลบเวอร์ชันแผนที่ได้"));
+          throw err;
+        } finally {
+          setIsVersionBusy(false);
+        }
+      },
+    });
   };
 
-  const handlePublishVersion = async () => {
-    if (!publishConfirmVersion) return;
-    setIsVersionBusy(true);
-    try {
-      const res = await api.post<MapVersion>(
-        `/api/admin/map-versions/${publishConfirmVersion.id}/publish`
-      );
-      setPublishConfirmVersion(null);
-      await loadVersionsAndMap(res.data.id);
-      showToast(
-        "success",
-        `ตั้ง "${res.data.name}" เป็นแผนที่ใช้งานจริง (Live) เรียบร้อยแล้ว`
-      );
-    } catch (err) {
-      showToast(
-        "error",
-        extractApiError(err, "ไม่สามารถเผยแพร่เวอร์ชันแผนที่ได้")
-      );
-    } finally {
-      setIsVersionBusy(false);
-    }
+  const handlePublishVersion = async (targetVer: MapVersion) => {
+    await confirm({
+      variant: "primary",
+      title: "ยืนยันการตั้งเป็นแผนที่ใช้งานจริง (Live)",
+      description: `ต้องการเผยแพร่ "${targetVer.name}" ให้ผู้ป่วยและญาติเห็นบนหน้าหลักทันทีใช่หรือไม่? (เวอร์ชันเดิมจะถูกเก็บไว้เป็นฉบับสำรอง สามารถสลับกลับได้ตลอดเวลา)`,
+      confirmLabel: "เผยแพร่ทันที",
+      cancelLabel: "ยกเลิก",
+      onConfirm: async () => {
+        setIsVersionBusy(true);
+        try {
+          const res = await api.post<MapVersion>(
+            `/api/admin/map-versions/${targetVer.id}/publish`
+          );
+          await loadVersionsAndMap(res.data.id);
+          showToast(
+            "success",
+            `ตั้ง "${res.data.name}" เป็นแผนที่ใช้งานจริง (Live) เรียบร้อยแล้ว`
+          );
+        } catch (err) {
+          showToast(
+            "error",
+            extractApiError(err, "ไม่สามารถเผยแพร่เวอร์ชันแผนที่ได้")
+          );
+          throw err;
+        } finally {
+          setIsVersionBusy(false);
+        }
+      },
+    });
   };
 
   const handleToggleSurveyVisible = (id: number) => {
@@ -1081,8 +1133,18 @@ export default function AdminMapPage() {
     showToast("success", "คัดลอกบล็อก 3D เรียบร้อยแล้ว ลากต่อเป็นตึก L/U ได้เลย");
   }, [selected3D, pushUndoSnapshot, showToast]);
 
-  const handleDeleteSelected3D = useCallback(() => {
+  const handleDeleteSelected3D = useCallback(async () => {
     if (!selected3D) return;
+    const blockLabel = selected3D.name || selected3D.short_name || selected3D.id;
+    const ok = await confirm({
+      variant: "danger",
+      title: "ยืนยันการลบบล็อก 3D",
+      description: `ต้องการลบบล็อก 3D "${blockLabel}" ออกจากแผนที่ใช่หรือไม่?`,
+      confirmLabel: "ลบบล็อก 3D",
+      cancelLabel: "ยกเลิก",
+    });
+    if (!ok) return;
+
     pushUndoSnapshot();
     if (selected3DIsCustom) {
       setOverrides3D((curr) => ({
@@ -1104,10 +1166,20 @@ export default function AdminMapPage() {
     setSelected3D(null);
     setHasUnsaved3D(true);
     showToast("success", "ลบบล็อกนี้ออกจากแผนที่ 3D แล้ว (กดบันทึก 3D หรือ Undo ได้)");
-  }, [selected3D, selected3DIsCustom, pushUndoSnapshot, showToast]);
+  }, [selected3D, selected3DIsCustom, pushUndoSnapshot, showToast, confirm]);
 
-  const handleResetSelected3D = useCallback(() => {
+  const handleResetSelected3D = useCallback(async () => {
     if (!selected3D || selected3DIsCustom) return;
+    const blockLabel = selected3D.name || selected3D.short_name || selected3D.id;
+    const ok = await confirm({
+      variant: "warning",
+      title: "ยืนยันการรีเซ็ตทรงตึก 3D",
+      description: `ต้องการล้างการปรับแต่งตำแหน่ง ขนาด และสีของ "${blockLabel}" กลับเป็นค่าตั้งต้นใช่หรือไม่?`,
+      confirmLabel: "รีเซ็ตค่าเดิม",
+      cancelLabel: "ยกเลิก",
+    });
+    if (!ok) return;
+
     pushUndoSnapshot();
     setOverrides3D((curr) => {
       const nextOv = { ...curr.overrides };
@@ -1117,7 +1189,7 @@ export default function AdminMapPage() {
     setSelected3D(null);
     setHasUnsaved3D(true);
     showToast("success", "รีเซ็ตทรงตึกกลับค่าตั้งต้นแล้ว (กดบันทึก 3D เพื่อยืนยัน)");
-  }, [selected3D, selected3DIsCustom, pushUndoSnapshot, showToast]);
+  }, [selected3D, selected3DIsCustom, pushUndoSnapshot, showToast, confirm]);
 
   const handleSave3DOverrides = useCallback(async () => {
     setIsSaving3D(true);
@@ -1259,7 +1331,7 @@ export default function AdminMapPage() {
     }
 
     if (mode === "delete") {
-      setDeleteTarget({
+      requestDeleteTarget({
         type: "node",
         id: node.id,
         label: `จุด #${node.id} ${node.name || "(จุดแยกทางเดิน)"}`,
@@ -1286,7 +1358,7 @@ export default function AdminMapPage() {
     }
 
     if (mode === "delete") {
-      setDeleteTarget({
+      requestDeleteTarget({
         type: "edge",
         id: edge.id,
         label: `เส้นเชื่อม #${edge.id} (จุด ${edge.from_node} - ${edge.to_node}, ${Math.round(
@@ -1397,42 +1469,50 @@ export default function AdminMapPage() {
     }
   };
 
-  const handleConfirmDelete = async () => {
-    if (!deleteTarget) return;
-    setIsDeleting(true);
-    try {
-      if (deleteTarget.type === "node") {
-        const beforeNode = nodes.find((n) => n.id === deleteTarget.id);
-        await api.delete(`/api/admin/nodes/${deleteTarget.id}`);
-        if (beforeNode) {
-          pushMapUndo({ kind: "delete_node", before: beforeNode });
+  const requestDeleteTarget = async (target: DeleteConfirmState) => {
+    await confirm({
+      variant: "danger",
+      title: "ยืนยันการลบข้อมูล",
+      description:
+        target.type === "node"
+          ? `ต้องการลบ ${target.label} ออกจากระบบใช่หรือไม่? เส้นเชื่อมทั้งหมดที่ต่อกับจุดนี้จะถูกลบออกด้วย`
+          : `ต้องการลบ ${target.label} ออกจากระบบใช่หรือไม่?`,
+      confirmLabel: "ยืนยันการลบ",
+      cancelLabel: "ยกเลิก",
+      onConfirm: async () => {
+        try {
+          if (target.type === "node") {
+            const beforeNode = nodes.find((n) => n.id === target.id);
+            await api.delete(`/api/admin/nodes/${target.id}`);
+            if (beforeNode) {
+              pushMapUndo({ kind: "delete_node", before: beforeNode });
+            }
+            setNodes((prev) => prev.filter((n) => n.id !== target.id));
+            setEdges((prev) =>
+              prev.filter(
+                (e) => e.from_node !== target.id && e.to_node !== target.id
+              )
+            );
+            showToast("success", "ลบจุดแล้ว");
+          } else if (target.type === "edge") {
+            const beforeEdge = edges.find((e) => e.id === target.id);
+            await api.delete(`/api/admin/edges/${target.id}`);
+            if (beforeEdge) {
+              pushMapUndo({ kind: "delete_edge", before: beforeEdge });
+            }
+            setEdges((prev) => prev.filter((e) => e.id !== target.id));
+            showToast("success", "ลบเส้นทางแล้ว");
+          } else {
+            await api.delete(`/api/admin/surveys/${target.id}`);
+            setSurveys((prev) => prev.filter((s) => s.id !== target.id));
+            showToast("success", "ลบรอยเดินแล้ว");
+          }
+        } catch (err) {
+          showToast("error", extractApiError(err, "ลบข้อมูลไม่สำเร็จ"));
+          throw err;
         }
-        setNodes((prev) => prev.filter((n) => n.id !== deleteTarget.id));
-        setEdges((prev) =>
-          prev.filter(
-            (e) => e.from_node !== deleteTarget.id && e.to_node !== deleteTarget.id
-          )
-        );
-        showToast("success", `ลบจุดแล้ว`);
-      } else if (deleteTarget.type === "edge") {
-        const beforeEdge = edges.find((e) => e.id === deleteTarget.id);
-        await api.delete(`/api/admin/edges/${deleteTarget.id}`);
-        if (beforeEdge) {
-          pushMapUndo({ kind: "delete_edge", before: beforeEdge });
-        }
-        setEdges((prev) => prev.filter((e) => e.id !== deleteTarget.id));
-        showToast("success", `ลบเส้นทางแล้ว`);
-      } else {
-        await api.delete(`/api/admin/surveys/${deleteTarget.id}`);
-        setSurveys((prev) => prev.filter((s) => s.id !== deleteTarget.id));
-        showToast("success", `ลบรอยเดินแล้ว`);
-      }
-      setDeleteTarget(null);
-    } catch (err) {
-      showToast("error", extractApiError(err, "ลบข้อมูลไม่สำเร็จ"));
-    } finally {
-      setIsDeleting(false);
-    }
+      },
+    });
   };
 
   if (!authChecked) {
@@ -1614,7 +1694,7 @@ export default function AdminMapPage() {
             {activeVersion && !activeVersion.is_live && (
               <button
                 type="button"
-                onClick={() => setPublishConfirmVersion(activeVersion)}
+                onClick={() => handlePublishVersion(activeVersion)}
                 disabled={isVersionBusy}
                 title="ตั้งเวอร์ชันฉบับร่างนี้เป็นแผนที่ใช้งานจริง (Publish Live)"
                 className="h-9 px-2.5 rounded-xl bg-[#047857] hover:bg-emerald-800 text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-xs shrink-0 cursor-pointer transition-colors"
@@ -2679,7 +2759,7 @@ export default function AdminMapPage() {
                         <button
                           type="button"
                           onClick={() =>
-                            setDeleteTarget({
+                            requestDeleteTarget({
                               type: "survey",
                               id: track.id,
                               label: `รอยเดินสำรวจ "${track.name}"`,
@@ -3001,49 +3081,6 @@ export default function AdminMapPage() {
                 </div>
               </div>
             </form>
-          </div>
-        </div>
-      )}
-
-      {/* Confirm Publish Live Version Modal */}
-      {publishConfirmVersion && (
-        <div className="fixed inset-0 z-[1100] bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-sm w-full p-5 space-y-4">
-            <div className="flex items-start gap-3">
-              <div className="w-10 h-10 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0">
-                <UploadCloud className="w-5 h-5" />
-              </div>
-              <div>
-                <h3 className="font-heading text-base font-bold text-[#0F172A]">
-                  ยืนยันการตั้งเป็นแผนที่จริง (Live)
-                </h3>
-                <p className="text-sm text-slate-600 mt-1 leading-relaxed">
-                  ต้องการเผยแพร่{" "}
-                  <strong className="text-[#0F172A]">
-                    {publishConfirmVersion.name}
-                  </strong>{" "}
-                  ให้ผู้ป่วยและญาติทุกคนเห็นบนหน้าหลักทันทีใช่หรือไม่? (เวอร์ชันเดิมจะถูกเก็บไว้เป็นฉบับสำรอง สามารถสลับกลับได้ตลอดเวลา)
-                </p>
-              </div>
-            </div>
-            <div className="flex items-center justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setPublishConfirmVersion(null)}
-                className="min-h-[42px] px-4 rounded-xl border border-slate-200 text-sm font-semibold text-slate-600 hover:bg-slate-50 cursor-pointer"
-              >
-                ยกเลิก
-              </button>
-              <button
-                type="button"
-                onClick={handlePublishVersion}
-                disabled={isVersionBusy}
-                className="min-h-[42px] px-4 rounded-xl bg-[#047857] hover:bg-emerald-800 disabled:opacity-60 text-white text-sm font-semibold inline-flex items-center gap-2 cursor-pointer"
-              >
-                {isVersionBusy && <Loader2 className="w-4 h-4 animate-spin" />}
-                <span>เผยแพร่ทันที</span>
-              </button>
-            </div>
           </div>
         </div>
       )}
@@ -3420,48 +3457,6 @@ export default function AdminMapPage() {
                 </button>
               </div>
             </form>
-          </div>
-        </div>
-      )}
-
-      {/* Delete Confirmation Modal */}
-      {deleteTarget && (
-        <div className="fixed inset-0 z-[1100] bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-sm w-full p-5 space-y-4">
-            <div className="flex items-start gap-3">
-              <div className="w-10 h-10 rounded-xl bg-[#FFE4E6] text-[#BE123C] flex items-center justify-center shrink-0">
-                <Trash2 className="w-5 h-5" />
-              </div>
-              <div>
-                <h3 className="font-heading text-base font-bold text-[#0F172A]">
-                  ยืนยันการลบข้อมูล
-                </h3>
-                <p className="text-sm text-slate-600 mt-1">
-                  ต้องการลบ {deleteTarget.label} ออกจากระบบใช่หรือไม่?
-                  {deleteTarget.type === "node" &&
-                    " (เส้นเชื่อมที่ต่อกับจุดนี้จะถูกลบออกด้วย)"}
-                </p>
-              </div>
-            </div>
-
-            <div className="flex items-center justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setDeleteTarget(null)}
-                className="min-h-[44px] px-4 rounded-xl border border-slate-200 text-sm font-semibold text-slate-600 hover:bg-slate-50 cursor-pointer"
-              >
-                ยกเลิก
-              </button>
-              <button
-                type="button"
-                onClick={handleConfirmDelete}
-                disabled={isDeleting}
-                className="min-h-[44px] px-4 rounded-xl bg-[#BE123C] hover:bg-rose-800 disabled:opacity-60 text-white text-sm font-semibold inline-flex items-center gap-2 cursor-pointer"
-              >
-                {isDeleting && <Loader2 className="w-4 h-4 animate-spin" />}
-                <span>ยืนยันการลบ</span>
-              </button>
-            </div>
           </div>
         </div>
       )}

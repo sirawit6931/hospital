@@ -676,25 +676,46 @@ export default function Admin3DMapEditor({
               "line-dasharray": [2, 1.5],
             },
           },
-          // Building Names Symbol Layer (Primary buildings cleanly labeled)
+          // Building Names Symbol Layer (Primary buildings)
           {
             id: "admin-building-labels",
             type: "symbol",
             source: "buildingLabels",
-            minzoom: 16,
+            minzoom: 15.5,
             filter: ["==", ["get", "priority"], 1],
             layout: {
-              "text-field": ["get", "short_name"],
+              "text-field": ["coalesce", ["get", "short_name"], ["get", "name"]],
               "text-font": ["Noto Sans Bold"],
               "text-size": 12,
               "text-max-width": 10,
-              "text-allow-overlap": false,
-              "text-padding": 6,
+              "text-allow-overlap": true,
+              "text-padding": 3,
             },
             paint: {
               "text-color": "#0F172A",
               "text-halo-color": "#FFFFFF",
               "text-halo-width": 2.2,
+            },
+          },
+          // Secondary & Custom Building Names Symbol Layer (Grey / Custom 3D buildings)
+          {
+            id: "admin-building-labels-secondary",
+            type: "symbol",
+            source: "buildingLabels",
+            minzoom: 16,
+            filter: ["!=", ["get", "priority"], 1],
+            layout: {
+              "text-field": ["coalesce", ["get", "short_name"], ["get", "name"]],
+              "text-font": ["Noto Sans Bold"],
+              "text-size": 10.5,
+              "text-max-width": 10,
+              "text-allow-overlap": false,
+              "text-padding": 3,
+            },
+            paint: {
+              "text-color": "#334155",
+              "text-halo-color": "#FFFFFF",
+              "text-halo-width": 2,
             },
           },
         ],

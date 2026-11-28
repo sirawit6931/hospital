@@ -3,15 +3,13 @@
 import dynamic from "next/dynamic";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Building2,
   CheckCircle2,
-  ChevronDown,
-  ChevronUp,
+  ChevronLeft,
   Headphones,
   Loader2,
-  Map as MapIcon,
   Navigation,
   QrCode,
-  Search,
   ShieldAlert,
   X,
 } from "lucide-react";
@@ -44,13 +42,17 @@ import {
   stopThaiNavigationSpeech,
 } from "@/lib/navigation";
 import { rankBuildingsByQuery } from "@/lib/search";
-import HospitalHeader from "@/components/HospitalHeader";
 import AnnouncementBanner from "@/components/AnnouncementBanner";
-import BuildingSearchBar from "@/components/BuildingSearchBar";
 import BuildingCard from "@/components/BuildingCard";
 import RoutePanel from "@/components/RoutePanel";
 import ServiceDirectory from "@/components/ServiceDirectory";
 import ArrivalModal from "@/components/ArrivalModal";
+import FloatingSearchOverlay, {
+  type QuickPoiChip,
+} from "@/components/FloatingSearchOverlay";
+import MobileBottomSheet, {
+  type SheetDetent,
+} from "@/components/MobileBottomSheet";
 
 const PublicNavigationMap = dynamic(
   () => import("@/components/maps/PublicNavigationMap"),
@@ -78,16 +80,16 @@ const Public3DMap = dynamic(
   }
 );
 
-type NavTab = "buildings" | "route" | "services";
+type PanelView = "none" | "buildings" | "route" | "services";
 
 const SNAP_THRESHOLD_METERS = 15;
 const ARRIVAL_THRESHOLD_METERS = 15;
 const REROUTE_COOLDOWN_MS = 5000;
 
 export default function HomePage() {
-  const [activeTab, setActiveTab] = useState<NavTab>("route");
+  const [panelView, setPanelView] = useState<PanelView>("none");
+  const [activeChipId, setActiveChipId] = useState<string | null>(null);
   const [mapViewMode, setMapViewMode] = useState<MapViewMode>("3d");
-  const [isDesktopViewport, setIsDesktopViewport] = useState<boolean>(true);
   const [searchInput, setSearchInput] = useState("");
   const [appliedQuery, setAppliedQuery] = useState("");
   const [activeFilter, setActiveFilter] = useState<FilterCategoryId>("all");
@@ -158,8 +160,8 @@ export default function HomePage() {
   const lastRerouteAtRef = useRef<number>(0);
   const routeAbortControllerRef = useRef<AbortController | null>(null);
 
-  // Mobile Bottom Sheet expansion state when viewing route map
-  const [sheetExpanded, setSheetExpanded] = useState(true);
+  // Mobile 3-detent iOS-style Bottom Sheet state ("peek" | "half" | "full")
+  const [sheetDetent, setSheetDetent] = useState<SheetDetent>("peek");
 
   const originBuilding = useMemo(() => {
     if (originBuildingId === null) return null;
@@ -490,16 +492,6 @@ export default function HomePage() {
         });
     }
   }, [fetchBuildings, fetchPublicMetadata, acquireGpsLocation]);
-
-  // Track desktop vs mobile breakpoint so only one WebGL/Leaflet map mounts at a time
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    const mq = window.matchMedia("(min-width: 768px)");
-    const update = () => setIsDesktopViewport(mq.matches);
-    update();
-    mq.addEventListener("change", update);
-    return () => mq.removeEventListener("change", update);
-  }, []);
 
   // Continuous Real-Time GPS Watch whenever in live GPS mode (paused during Mock GPS or Simulate Walk)
   useEffect(() => {
@@ -907,8 +899,8 @@ export default function HomePage() {
     }
     simDistanceRef.current = 0;
 
-    setActiveTab("route");
-    setSheetExpanded(false);
+    setPanelView("route");
+    setSheetDetent("peek");
     setFollowUser(true);
     setHeadingUpMode(true);
     setIsNavigating(true);
@@ -992,8 +984,9 @@ export default function HomePage() {
     setMockWalkProgress(0);
     setFocusedNode(null);
     setTargetBuilding(building);
-    setActiveTab("route");
-    setSheetExpanded(true);
+    setActiveChipId(null);
+    setPanelView("route");
+    setSheetDetent("half");
   }, []);
 
   const handleNavigateToServiceNode = useCallback(
@@ -1019,8 +1012,11 @@ export default function HomePage() {
   const handleSearchSubmit = (query: string) => {
     const trimmed = query.trim();
     setAppliedQuery(trimmed);
+    setActiveChipId(null);
     if (trimmed) {
       setActiveFilter("all");
+      setPanelView("buildings");
+      setSheetDetent("half");
     }
     fetchBuildings(trimmed);
   };
@@ -1028,6 +1024,7 @@ export default function HomePage() {
   const handleClearSearch = () => {
     setSearchInput("");
     setAppliedQuery("");
+    setActiveChipId(null);
     fetchBuildings("");
   };
 
@@ -1035,7 +1032,57 @@ export default function HomePage() {
     setSearchInput(fillText);
     setAppliedQuery(fillText);
     setActiveFilter("all");
+    setActiveChipId(null);
     setFocusedNode(building);
+  };
+
+  const handleSelectPoiChip = (chip: QuickPoiChip) => {
+    // Tapping an active chip collapses the overlay back to pure map
+    if (activeChipId === chip.id) {
+      setActiveChipId(null);
+      setSearchInput("");
+      setAppliedQuery("");
+      setActiveFilter("all");
+      setPanelView(targetBuilding ? "route" : "none");
+      setSheetDetent("peek");
+      return;
+    }
+
+    setActiveChipId(chip.id);
+    if (chip.action.type === "services") {
+      setPanelView("services");
+      setSheetDetent("half");
+    } else if (chip.action.type === "all_buildings") {
+      setSearchInput("");
+      setAppliedQuery("");
+      setActiveFilter("all");
+      setPanelView("buildings");
+      setSheetDetent("half");
+    } else if (chip.action.type === "search") {
+      setSearchInput(chip.action.query);
+      setAppliedQuery(chip.action.query);
+      setActiveFilter("all");
+      setPanelView("buildings");
+      setSheetDetent("half");
+    } else if (chip.action.type === "filter") {
+      setSearchInput("");
+      setAppliedQuery("");
+      setActiveFilter(chip.action.categoryId);
+      setPanelView("buildings");
+      setSheetDetent("half");
+    }
+  };
+
+  const handleClosePanel = () => {
+    if (panelView === "route") {
+      setTargetBuilding(null);
+      setRouteData(null);
+      setRouteError(null);
+      setFocusedNode(null);
+    }
+    setActiveChipId(null);
+    setPanelView("none");
+    setSheetDetent("peek");
   };
 
   const handleChangeOriginMode = (
@@ -1206,31 +1253,13 @@ export default function HomePage() {
       </div>
     ) : null;
 
-  // Building Search Content (Figma Frame 1)
+  // Building List Content (shown inside Desktop Floating Card or Mobile Bottom Sheet)
   const searchContent = (
-    <div className="space-y-4">
+    <div className="space-y-3.5">
       {qrOriginNotice}
 
-      {/* Live Autocomplete & Fuzzy Search Bar */}
-      <BuildingSearchBar
-        value={searchInput}
-        allBuildings={allBuildings.length > 0 ? allBuildings : buildings}
-        categories={categories}
-        onChange={(nextVal) => {
-          setSearchInput(nextVal);
-          if (!nextVal.trim() && appliedQuery) {
-            setAppliedQuery("");
-            fetchBuildings("");
-          }
-        }}
-        onSubmit={handleSearchSubmit}
-        onClear={handleClearSearch}
-        onSelectSuggestion={handleSelectSuggestion}
-        onRouteSuggestion={handleSelectRoute}
-      />
-
-      {/* Horizontal Filter Chips (driven by GET /api/categories) */}
-      <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5">
+      {/* Category Filter Chips (driven by GET /api/categories) */}
+      <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
         {filterChips.map((chip) => {
           const isActive = activeFilter === chip.id;
           const totalCount =
@@ -1242,15 +1271,15 @@ export default function HomePage() {
               key={chip.id}
               type="button"
               onClick={() => setActiveFilter(chip.id)}
-              className={`min-h-[44px] px-4 rounded-full text-sm font-semibold whitespace-nowrap border transition-colors inline-flex items-center gap-2 cursor-pointer ${
+              className={`h-8 px-3 rounded-full text-xs font-semibold whitespace-nowrap border transition-colors inline-flex items-center gap-1.5 cursor-pointer ${
                 isActive
-                  ? "bg-[#0F766E] border-[#0F766E] text-white shadow-sm"
-                  : "bg-white border-slate-200 text-slate-700 hover:border-teal-300 hover:text-[#0F766E]"
+                  ? "bg-[#0F766E] border-[#0F766E] text-white"
+                  : "bg-slate-50 border-slate-200/90 text-slate-700 hover:border-teal-300 hover:text-[#0F766E]"
               }`}
             >
               {chip.colorHex && (
                 <span
-                  className="w-2.5 h-2.5 rounded-full shrink-0 border border-black/15"
+                  className="w-2 h-2 rounded-full shrink-0 border border-black/15"
                   style={{
                     backgroundColor: isActive ? "#FFFFFF" : chip.colorHex,
                   }}
@@ -1265,24 +1294,9 @@ export default function HomePage() {
         })}
       </div>
 
-      {/* Building List Header */}
-      <div className="flex items-center justify-between pt-1">
-        <h2 className="font-heading text-base font-bold text-[#0F172A]">
-          รายชื่อตึกและแผนก
-          {searchInput.trim() && (
-            <span className="text-sm font-normal text-slate-500 ml-1.5">
-              (&ldquo;{searchInput.trim()}&rdquo;)
-            </span>
-          )}
-        </h2>
-        <span className="text-xs font-semibold text-slate-500">
-          {filteredBuildings.length} อาคาร
-        </span>
-      </div>
-
       {/* Building Cards List */}
       {isLoadingBuildings ? (
-        <div className="rounded-2xl bg-white border border-slate-200 p-8 flex flex-col items-center justify-center gap-2 text-slate-500">
+        <div className="rounded-2xl bg-slate-50 border border-slate-200/80 p-8 flex flex-col items-center justify-center gap-2 text-slate-500">
           <Loader2 className="w-6 h-6 animate-spin text-[#0F766E]" />
           <span className="text-sm">กำลังโหลดข้อมูลอาคาร...</span>
         </div>
@@ -1296,19 +1310,19 @@ export default function HomePage() {
             <button
               type="button"
               onClick={() => fetchBuildings(appliedQuery)}
-              className="min-h-[40px] px-3.5 rounded-lg bg-white border border-rose-200 text-xs font-bold text-[#BE123C] cursor-pointer"
+              className="min-h-[38px] px-3.5 rounded-xl bg-white border border-rose-200 text-xs font-bold text-[#BE123C] cursor-pointer"
             >
-              ลองใหม่อีกครั้ง
+              ลองใหม่
             </button>
           </div>
         </div>
       ) : filteredBuildings.length === 0 ? (
-        <div className="rounded-2xl bg-white border border-slate-200 p-7 text-center space-y-2">
+        <div className="rounded-2xl bg-slate-50 border border-slate-200/80 p-7 text-center space-y-2">
           <p className="font-heading text-sm font-bold text-slate-800">
-            ไม่พบอาคารหรือแผนกที่ตรงกับเงื่อนไข
+            ไม่พบอาคารหรือแผนกที่ค้นหา
           </p>
           <p className="text-xs text-slate-500">
-            ลองล้างคำค้นหาหรือเปลี่ยนตัวกรองเป็น &ldquo;ทั้งหมด&rdquo;
+            ลองล้างคำค้นหาหรือเลือกดูอาคารทั้งหมด
           </p>
           {(searchInput.trim() || appliedQuery || activeFilter !== "all") && (
             <button
@@ -1317,14 +1331,14 @@ export default function HomePage() {
                 setActiveFilter("all");
                 handleClearSearch();
               }}
-              className="mt-2 min-h-[44px] px-4 rounded-xl bg-teal-50 text-[#0F766E] text-sm font-semibold cursor-pointer"
+              className="mt-2 h-9 px-4 rounded-full bg-teal-50 text-[#0F766E] text-xs font-bold cursor-pointer"
             >
-              แสดงอาคารทั้งหมด
+              แสดงทั้งหมด
             </button>
           )}
         </div>
       ) : (
-        <div className="space-y-3 pb-4">
+        <div className="space-y-3 pb-2">
           {filteredBuildings.map((building) => (
             <BuildingCard
               key={building.id}
@@ -1334,7 +1348,10 @@ export default function HomePage() {
               isSelected={targetBuilding?.id === building.id}
               searchQuery={searchInput}
               onSelectRoute={handleSelectRoute}
-              onFocusOnMap={(b) => setFocusedNode(b)}
+              onFocusOnMap={(b) => {
+                setFocusedNode(b);
+                setSheetDetent("peek");
+              }}
             />
           ))}
         </div>
@@ -1359,9 +1376,9 @@ export default function HomePage() {
         <button
           type="button"
           onClick={() => setShowArrivalModal(true)}
-          className="min-h-[38px] px-3 rounded-xl bg-[#047857] hover:bg-emerald-800 text-white text-xs font-bold shrink-0 cursor-pointer"
+          className="h-9 px-3 rounded-xl bg-[#047857] hover:bg-emerald-800 text-white text-xs font-bold shrink-0 cursor-pointer"
         >
-          ดูคำแนะนำตึก
+          ข้อมูลตึก
         </button>
       </div>
     ) : null;
@@ -1380,7 +1397,10 @@ export default function HomePage() {
     isNavigating,
     onChangeOriginMode: handleChangeOriginMode,
     onSwapOriginAndTarget: handleSwapOriginAndTarget,
-    onPickTargetTab: () => setActiveTab("buildings"),
+    onPickTargetTab: () => {
+      setPanelView("buildings");
+      setSheetDetent("half");
+    },
     onRetryRoute: () => {
       if (targetBuilding) {
         lastRerouteAtRef.current = Date.now();
@@ -1392,6 +1412,8 @@ export default function HomePage() {
     onStartNavigation: handleStartNavigation,
     onEndNavigation: handleEndNavigation,
   };
+
+  const hasLeftPanelOpen = !isNavigating && panelView !== "none";
 
   const sharedMapProps = {
     mapViewMode,
@@ -1421,6 +1443,7 @@ export default function HomePage() {
     mockGpsEnabled,
     isMockWalking,
     mockWalkProgress,
+    hasLeftPanelOpen,
     onSelectBuilding: handleSelectRoute,
     onLocateMe: handleLocateMeClick,
     onChangeFollowUser: setFollowUser,
@@ -1443,267 +1466,247 @@ export default function HomePage() {
       <PublicNavigationMap {...sharedMapProps} />
     );
 
-  return (
-    <div className="h-dvh w-full overflow-hidden flex flex-col md:flex-row bg-[#F8FAFC]">
-      {/* ================= DESKTOP / TABLET LEFT SIDEBAR (420px) ================= */}
-      <aside className="hidden md:flex md:w-[420px] md:shrink-0 h-full flex-col border-r border-slate-200 bg-[#F8FAFC]">
-        {previewVersionId && (
-          <div className="shrink-0 bg-amber-500 text-white px-3.5 py-2 flex items-center justify-between gap-2 text-xs font-bold">
-            <span className="truncate">
-              โหมดตัวอย่างแผนที่ฉบับร่าง (เวอร์ชัน #{previewVersionId})
-            </span>
-            <a
-              href="/"
-              className="shrink-0 px-2.5 py-1 rounded-lg bg-white/20 hover:bg-white/30 text-white text-[11px]"
-            >
-              กลับหน้าจริง
-            </a>
+  const activePanelTitle =
+    panelView === "route"
+      ? targetBuilding?.name || "เส้นทางเดิน"
+      : panelView === "services"
+      ? "จุดบริการ"
+      : searchInput.trim()
+      ? `ผลการค้นหา "${searchInput.trim()}"`
+      : `อาคารทั้งหมด (${filteredBuildings.length})`;
+
+  const activePanelBody = (
+    <>
+      {panelView === "buildings" && searchContent}
+      {panelView === "route" && (
+        <>
+          {arrivalBannerInPanel}
+          <RoutePanel {...routePanelProps} />
+        </>
+      )}
+      {panelView === "services" && (
+        <ServiceDirectory
+          servicePoints={servicePoints}
+          buildings={allBuildings.length > 0 ? allBuildings : buildings}
+          isLoading={isLoadingServices}
+          error={servicesError}
+          onRetry={fetchPublicMetadata}
+          onNavigateToNode={handleNavigateToServiceNode}
+        />
+      )}
+      {panelView === "none" && searchContent}
+    </>
+  );
+
+  // Mobile Bottom Sheet compact peek header (adapts cleanly to route vs explore vs directory)
+  const mobileSheetHeader =
+    panelView === "route" && targetBuilding ? (
+      <div className="flex items-center justify-between gap-2.5">
+        <div className="min-w-0 flex-1">
+          <div className="font-heading text-[15px] font-bold text-[#0F172A] truncate">
+            {routeData?.target_building?.name || targetBuilding.name}
           </div>
-        )}
-        <HospitalHeader gpsStatus={gpsStatus} onLocateMe={handleLocateMeClick} />
-        <AnnouncementBanner announcements={announcements} />
-
-        {/* Desktop Tab Bar */}
-        <nav
-          aria-label="เมนูหลัก"
-          className="shrink-0 bg-white border-b border-slate-200 px-3 py-2 grid grid-cols-3 gap-1.5"
-        >
-          <button
-            type="button"
-            onClick={() => setActiveTab("buildings")}
-            className={`min-h-[44px] rounded-xl text-sm font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
-              activeTab === "buildings"
-                ? "bg-[#CCFBF1] text-[#0F766E]"
-                : "text-slate-600 hover:bg-slate-100"
-            }`}
-          >
-            <Search className="w-4 h-4" />
-            <span>ค้นหาตึก</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab("route")}
-            className={`min-h-[46px] rounded-full text-sm font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
-              activeTab === "route"
-                ? "bg-[#0F766E] text-white shadow-[0_4px_12px_rgba(15,118,110,0.3)] -translate-y-0.5"
-                : "bg-white border border-slate-200 text-slate-700 shadow-xs hover:border-teal-300 hover:text-[#0F766E]"
-            }`}
-          >
-            <MapIcon className="w-4 h-4" />
-            <span>เส้นทาง</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab("services")}
-            className={`min-h-[44px] rounded-xl text-sm font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
-              activeTab === "services"
-                ? "bg-[#CCFBF1] text-[#0F766E]"
-                : "text-slate-600 hover:bg-slate-100"
-            }`}
-          >
-            <Headphones className="w-4 h-4" />
-            <span>จุดบริการ</span>
-          </button>
-        </nav>
-
-        {/* Desktop Scrollable Sidebar Content */}
-        <div className="flex-1 overflow-y-auto p-4">
-          {activeTab === "buildings" && searchContent}
-          {activeTab === "route" && (
-            <>
-              {arrivalBannerInPanel}
-              <RoutePanel {...routePanelProps} />
-            </>
-          )}
-          {activeTab === "services" && (
-            <ServiceDirectory
-              servicePoints={servicePoints}
-              buildings={allBuildings.length > 0 ? allBuildings : buildings}
-              isLoading={isLoadingServices}
-              error={servicesError}
-              onRetry={fetchPublicMetadata}
-              onNavigateToNode={handleNavigateToServiceNode}
-            />
-          )}
-        </div>
-      </aside>
-
-      {/* ================= DESKTOP / TABLET RIGHT MAP AREA ================= */}
-      <main className="hidden md:block flex-1 h-full relative">
-        {isDesktopViewport ? activeMapElement : null}
-      </main>
-
-      {/* ================= MOBILE FULL-EXPERIENCE WEB APP (< 768px) ================= */}
-      <div className="flex md:hidden flex-col h-dvh w-full overflow-hidden">
-        {/* Hide header & announcements during Active Navigation on Mobile for full-screen Google Maps experience */}
-        {!isNavigating && (
-          <>
-            {previewVersionId && (
-              <div className="shrink-0 bg-amber-500 text-white px-3 py-1.5 flex items-center justify-between gap-2 text-xs font-bold">
-                <span className="truncate">
-                  ตัวอย่างแผนที่ฉบับร่าง (#{previewVersionId})
-                </span>
-                <a
-                  href="/"
-                  className="shrink-0 px-2 py-0.5 rounded bg-white/20 hover:bg-white/30 text-white text-[11px]"
-                >
-                  หน้าจริง
-                </a>
-              </div>
-            )}
-            <HospitalHeader gpsStatus={gpsStatus} onLocateMe={handleLocateMeClick} />
-            <AnnouncementBanner announcements={announcements} compact />
-          </>
-        )}
-
-        {/* Mobile Main Stage */}
-        <div className="flex-1 min-h-0 relative overflow-hidden">
-          {!isNavigating && activeTab === "buildings" && (
-            <div className="h-full overflow-y-auto p-4">{searchContent}</div>
-          )}
-
-          {!isNavigating && activeTab === "services" && (
-            <div className="h-full overflow-y-auto p-4">
-              <ServiceDirectory
-                servicePoints={servicePoints}
-                buildings={allBuildings.length > 0 ? allBuildings : buildings}
-                isLoading={isLoadingServices}
-                error={servicesError}
-                onRetry={fetchPublicMetadata}
-                onNavigateToNode={handleNavigateToServiceNode}
-              />
-            </div>
-          )}
-
-          {(isNavigating || activeTab === "route") && (
-            <div className="h-full w-full relative flex flex-col">
-              {/* Full-screen Map behind Bottom Sheet */}
-              <div className="flex-1 relative min-h-0">
-                {!isDesktopViewport ? activeMapElement : null}
-
-                {/* Mobile Slide-Up Bottom Sheet (hidden during Active Navigation Mode) */}
-                {!isNavigating && (
-                  <div
-                    className={`absolute inset-x-0 bottom-0 z-[500] bg-[#F8FAFC] rounded-t-3xl border-t border-slate-200 shadow-[0_-10px_30px_rgba(15,23,42,0.18)] transition-all duration-300 flex flex-col ${
-                      sheetExpanded ? "max-h-[72%]" : "max-h-[126px]"
-                    }`}
-                  >
-                    <div className="w-full pt-2.5 pb-2 px-4 flex flex-col items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => setSheetExpanded((prev) => !prev)}
-                        className="w-full flex flex-col items-center gap-1 cursor-pointer"
-                        aria-label={
-                          sheetExpanded
-                            ? "ย่อแผงรายละเอียดเส้นทาง"
-                            : "ขยายแผงรายละเอียดเส้นทาง"
-                        }
-                      >
-                        <span className="w-10 h-1.5 rounded-full bg-slate-300" />
-                        <div className="w-full flex items-center justify-between pt-1 gap-2">
-                          <span className="font-heading text-sm font-bold text-[#0F172A] truncate">
-                            {routeData
-                              ? `${routeData.target_building.name} • ${Math.max(
-                                  1,
-                                  Math.round(routeData.estimated_walk_min)
-                                )} นาที (${Math.round(
-                                  routeData.total_distance_m
-                                )} ม.)`
-                              : targetBuilding
-                              ? targetBuilding.name
-                              : "รายละเอียดเส้นทางเดิน"}
-                          </span>
-                          <span className="inline-flex items-center gap-1 text-xs font-bold text-[#0F766E] shrink-0">
-                            {sheetExpanded ? (
-                              <>
-                                <span>ดูแผนที่</span>
-                                <ChevronDown className="w-4 h-4" />
-                              </>
-                            ) : (
-                              <>
-                                <span>รายละเอียด</span>
-                                <ChevronUp className="w-4 h-4" />
-                              </>
-                            )}
-                          </span>
-                        </div>
-                      </button>
-
-                      {/* 1-tap Start Navigation button visible even when Bottom Sheet is collapsed */}
-                      {!sheetExpanded && routeData && (
-                        <button
-                          type="button"
-                          onClick={handleStartNavigation}
-                          className="w-full min-h-[42px] px-4 rounded-xl bg-[#0F766E] hover:bg-[#115E59] text-white text-sm font-bold flex items-center justify-center gap-2 shadow-sm cursor-pointer"
-                        >
-                          <Navigation className="w-4 h-4" />
-                          <span>เริ่มนำทาง</span>
-                        </button>
-                      )}
-                    </div>
-
-                    {sheetExpanded && (
-                      <div className="overflow-y-auto px-4 pb-4 flex-1">
-                        {arrivalBannerInPanel}
-                        <RoutePanel {...routePanelProps} />
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
+          <div className="text-xs font-medium text-slate-500 mt-0.5 tabular-nums">
+            {isLoadingRoute
+              ? "กำลังคำนวณเส้นทาง..."
+              : routeData
+              ? `${Math.max(1, Math.round(routeData.estimated_walk_min))} นาที · ${Math.round(
+                  routeData.total_distance_m
+                )} ม.`
+              : routeError
+              ? "ไม่สามารถคำนวณเส้นทางได้"
+              : "เลือกเส้นทาง"}
+          </div>
         </div>
 
-        {/* Mobile Bottom Navigation Bar (hidden during Active Navigation for full-screen map) */}
-        {!isNavigating && (
-          <nav
-            aria-label="แถบเมนูล่าง"
-            className="relative z-[520] shrink-0 overflow-visible bg-white border-t border-slate-200 px-2.5 py-1.5 grid grid-cols-3 items-end gap-2 shadow-[0_-2px_10px_rgba(15,23,42,0.06)]"
-          >
+        <div className="flex items-center gap-1.5 shrink-0">
+          {routeData && (
             <button
               type="button"
-              onClick={() => setActiveTab("buildings")}
-              className={`min-h-[50px] rounded-xl flex flex-col items-center justify-center gap-0.5 text-xs font-bold transition-colors cursor-pointer ${
-                activeTab === "buildings"
-                  ? "bg-[#CCFBF1] text-[#0F766E]"
-                  : "text-slate-600 hover:bg-slate-50"
-              }`}
+              onClick={handleStartNavigation}
+              className="h-9 px-3.5 rounded-full bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-sm cursor-pointer"
             >
-              <Search className="w-5 h-5" />
-              <span>ค้นหาตึก</span>
+              <Navigation className="w-3.5 h-3.5" />
+              <span>เริ่มนำทาง</span>
             </button>
+          )}
+          <button
+            type="button"
+            onClick={handleClosePanel}
+            aria-label="ปิดเส้นทาง"
+            className="w-9 h-9 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      </div>
+    ) : panelView === "buildings" || panelView === "services" ? (
+      <div className="flex items-center justify-between gap-2">
+        <div className="min-w-0">
+          <h2 className="font-heading text-[15px] font-bold text-[#0F172A] truncate">
+            {activePanelTitle}
+          </h2>
+          <p className="text-[11.5px] text-slate-500">
+            {sheetDetent === "peek"
+              ? "ลากขึ้นเพื่อดูรายการ"
+              : "แตะที่รายการเพื่อดูเส้นทาง"}
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={handleClosePanel}
+          aria-label="ปิดแผง"
+          className="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center shrink-0 cursor-pointer"
+        >
+          <X className="w-4 h-4" />
+        </button>
+      </div>
+    ) : (
+      <div className="flex items-center justify-between gap-2">
+        <div className="min-w-0">
+          <div className="font-heading text-[15px] font-bold text-[#0F172A] truncate">
+            โรงพยาบาลสกลนคร
+          </div>
+          <p className="text-[11.5px] text-slate-500 truncate">
+            แตะตึกบนแผนที่ หรือลากขึ้น
+          </p>
+        </div>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              setPanelView("buildings");
+              setSheetDetent("half");
+            }}
+            className="h-9 px-3 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <Building2 className="w-3.5 h-3.5 text-[#0F766E]" />
+            <span>ตึกทั้งหมด</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setPanelView("services");
+              setSheetDetent("half");
+            }}
+            className="h-9 px-3 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <Headphones className="w-3.5 h-3.5 text-[#0F766E]" />
+            <span>จุดบริการ</span>
+          </button>
+        </div>
+      </div>
+    );
 
-            <div className="flex justify-center">
+  return (
+    <div className="relative h-dvh w-screen overflow-hidden bg-[#E6EDF4]">
+      {/* ================= LAYER 0: 100% FULL-VIEWPORT INTERACTIVE MAP ================= */}
+      <main className="fixed inset-0 z-0">{activeMapElement}</main>
+
+      {/* ================= LAYER 1: FLOATING SEARCH BAR + QUICK POI CHIPS ================= */}
+      {!isNavigating && (
+        <div className="fixed top-3 left-3 right-3 md:top-3.5 md:left-4 md:right-20 z-[510] pointer-events-none space-y-2">
+          {previewVersionId && (
+            <div className="pointer-events-auto max-w-[380px] rounded-xl bg-amber-500 text-white px-3.5 py-2 flex items-center justify-between gap-2 text-xs font-bold shadow-md">
+              <span className="truncate">
+                ตัวอย่างแผนที่ฉบับร่าง (#{previewVersionId})
+              </span>
+              <a
+                href="/"
+                className="shrink-0 px-2.5 py-1 rounded-lg bg-white/20 hover:bg-white/30 text-white text-[11px]"
+              >
+                หน้าจริง
+              </a>
+            </div>
+          )}
+
+          <FloatingSearchOverlay
+            value={searchInput}
+            allBuildings={allBuildings.length > 0 ? allBuildings : buildings}
+            categories={categories}
+            activeChipId={activeChipId}
+            gpsStatus={gpsStatus}
+            onChange={(nextVal) => {
+              setSearchInput(nextVal);
+              if (!nextVal.trim() && appliedQuery) {
+                setAppliedQuery("");
+                fetchBuildings("");
+              }
+            }}
+            onSubmit={handleSearchSubmit}
+            onClear={handleClearSearch}
+            onSelectSuggestion={handleSelectSuggestion}
+            onRouteSuggestion={handleSelectRoute}
+            onSelectPoiChip={handleSelectPoiChip}
+            onBrandClick={handleClosePanel}
+          />
+
+          {/* Compact Floating Hospital Announcement (clears right map control stack on mobile) */}
+          {panelView === "none" && announcements.length > 0 && (
+            <div className="pointer-events-auto max-w-[380px] pr-12 md:pr-0">
+              <AnnouncementBanner announcements={announcements} floating compact />
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ================= LAYER 2: DESKTOP FLOATING SIDE CARD (Apple / Google Maps style) ================= */}
+      {!isNavigating && panelView !== "none" && (
+        <aside className="hidden md:flex fixed top-[72px] left-4 bottom-4 z-[500] w-[380px] flex-col pointer-events-none">
+          <div className="pointer-events-auto rounded-[20px] bg-white/96 backdrop-blur-xl border border-black/[0.08] shadow-[0_8px_32px_rgba(15,23,42,0.14)] flex flex-col max-h-full overflow-hidden">
+            {/* Clean Floating Card Header */}
+            <div className="shrink-0 px-4 py-3 border-b border-slate-100 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 min-w-0">
+                {panelView === "route" && (
+                  <button
+                    type="button"
+                    onClick={() => setPanelView("buildings")}
+                    title="กลับไปรายชื่ออาคาร"
+                    aria-label="กลับไปรายชื่ออาคาร"
+                    className="w-7 h-7 rounded-full hover:bg-slate-100 text-slate-600 flex items-center justify-center shrink-0 cursor-pointer"
+                  >
+                    <ChevronLeft className="w-4 h-4" />
+                  </button>
+                )}
+                <h2 className="font-heading text-[15px] font-bold text-[#0F172A] truncate">
+                  {activePanelTitle}
+                </h2>
+              </div>
               <button
                 type="button"
-                onClick={() => setActiveTab("route")}
-                className={`relative -mt-3.5 w-full max-w-[116px] min-h-[58px] rounded-full px-3 py-1.5 flex flex-col items-center justify-center gap-0.5 text-xs font-bold border-2 transition-all cursor-pointer ${
-                  activeTab === "route"
-                    ? "bg-[#0F766E] text-white border-white shadow-[0_6px_16px_rgba(15,118,110,0.36)] ring-1 ring-teal-700/15"
-                    : "bg-white text-slate-700 border-slate-100 shadow-[0_4px_12px_rgba(15,23,42,0.12)] hover:text-[#0F766E] hover:border-teal-100"
-                }`}
+                onClick={handleClosePanel}
+                aria-label="ปิดแผงข้อมูล"
+                title="ปิด"
+                className="w-7 h-7 rounded-full hover:bg-slate-100 text-slate-500 hover:text-slate-800 flex items-center justify-center shrink-0 cursor-pointer"
               >
-                <MapIcon className="w-5 h-5" />
-                <span>เส้นทาง</span>
+                <X className="w-4 h-4" />
               </button>
             </div>
 
-            <button
-              type="button"
-              onClick={() => setActiveTab("services")}
-              className={`min-h-[50px] rounded-xl flex flex-col items-center justify-center gap-0.5 text-xs font-bold transition-colors cursor-pointer ${
-                activeTab === "services"
-                  ? "bg-[#CCFBF1] text-[#0F766E]"
-                  : "text-slate-600 hover:bg-slate-50"
-              }`}
-            >
-              <Headphones className="w-5 h-5" />
-              <span>จุดบริการ</span>
-            </button>
-          </nav>
-        )}
-      </div>
+            {/* Scrollable Panel Body */}
+            <div className="flex-1 min-h-0 overflow-y-auto p-3.5">
+              {activePanelBody}
+            </div>
+          </div>
+        </aside>
+      )}
+
+      {/* ================= LAYER 3: MOBILE 3-DETENT DRAGGABLE BOTTOM SHEET ================= */}
+      {!isNavigating && (
+        <MobileBottomSheet
+          detent={sheetDetent}
+          onChangeDetent={(next) => {
+            setSheetDetent(next);
+            if (next !== "peek" && panelView === "none") {
+              setPanelView("buildings");
+            }
+          }}
+          peekHeightPx={panelView === "route" && targetBuilding ? 92 : 88}
+          headerContent={mobileSheetHeader}
+        >
+          {activePanelBody}
+        </MobileBottomSheet>
+      )}
 
       {/* Real-time Arrival Detection Modal (< 15m from destination) */}
       {showArrivalModal && targetBuilding && (
@@ -1719,7 +1722,8 @@ export default function HomePage() {
             dismissedArrivalKeyRef.current = `${targetBuilding.id}`;
             setShowArrivalModal(false);
             handleEndNavigation();
-            setActiveTab("buildings");
+            setPanelView("buildings");
+            setSheetDetent("half");
           }}
         />
       )}

@@ -55,18 +55,26 @@ h3,
 }
 
 .leaflet-control-zoom {
-  border: 1px solid #CBD5E1 !important;
-  border-radius: 12px !important;
+  border: 1px solid rgba(15, 23, 42, 0.08) !important;
+  border-radius: 16px !important;
   overflow: hidden;
-  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.12) !important;
+  background: rgba(255, 255, 255, 0.92) !important;
+  backdrop-filter: blur(16px);
+  box-shadow: 0 4px 16px rgba(15, 23, 42, 0.12) !important;
 }
 
 .leaflet-control-zoom a {
   width: 38px !important;
   height: 38px !important;
   line-height: 38px !important;
-  color: #0F172A !important;
+  color: #334155 !important;
+  background: transparent !important;
   font-weight: 600;
+}
+
+.leaflet-control-zoom a:hover {
+  background: rgba(241, 245, 249, 0.85) !important;
+  color: #0F172A !important;
 }
 
 .leaflet-tooltip.hospital-pin-label {
@@ -103,15 +111,24 @@ h3,
   animation: gps-pulse 2s infinite;
 }
 
-/* MapLibre GL JS clean healthcare controls */
+/* MapLibre GL JS Apple Maps style frosted controls */
 .maplibregl-ctrl-group {
-  border-radius: 12px !important;
-  border: 1px solid #CBD5E1 !important;
+  border-radius: 16px !important;
+  border: 1px solid rgba(15, 23, 42, 0.08) !important;
+  background: rgba(255, 255, 255, 0.92) !important;
+  backdrop-filter: blur(16px);
   overflow: hidden;
-  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.12) !important;
+  box-shadow: 0 4px 16px rgba(15, 23, 42, 0.12) !important;
 }
 
 .maplibregl-ctrl-group button {
   width: 38px !important;
   height: 38px !important;
+}
+
+@media (max-width: 767px) {
+  .maplibregl-ctrl-bottom-right,
+  .leaflet-bottom.leaflet-right .leaflet-control-zoom {
+    display: none !important;
+  }
 }

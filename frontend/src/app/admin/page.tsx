@@ -1,7 +1,9 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useConfirm } from "@/components/providers/ConfirmDialogProvider";
+import { useUnsavedGuard } from "@/components/providers/UnsavedChangesProvider";
 import {
   ArrowLeft,
   Box,
@@ -143,6 +145,7 @@ interface ServicePointForm {
 }
 
 export default function AdminBuildingsWorkspacePage() {
+  const confirm = useConfirm();
   const [mode, setMode] = useState<WorkspaceMode>("buildings");
   const [nodes, setNodes] = useState<MapNode[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
@@ -180,14 +183,14 @@ export default function AdminBuildingsWorkspacePage() {
   const [catModal, setCatModal] = useState<CategoryForm | null>(null);
   const [deptModal, setDeptModal] = useState<DepartmentForm | null>(null);
   const [spModal, setSpModal] = useState<ServicePointForm | null>(null);
-  const [deleteTarget, setDeleteTarget] = useState<{
-    kind: "building" | "category" | "department" | "service_point";
-    id: number;
-    label: string;
-  } | null>(null);
+
+  // Initial snapshots for Unsaved Changes detection on edit modals
+  const buildingInitRef = useRef<string | null>(null);
+  const catInitRef = useRef<string | null>(null);
+  const deptInitRef = useRef<string | null>(null);
+  const spInitRef = useRef<string | null>(null);
 
   const [isSaving, setIsSaving] = useState(false);
-  const [isDeleting, setIsDeleting] = useState(false);
   const [updatingStatusId, setUpdatingStatusId] = useState<number | null>(null);
 
   const [toast, setToast] = useState<{
@@ -406,14 +409,24 @@ export default function AdminBuildingsWorkspacePage() {
   };
 
   const handleRemovePhoto = async (building: MapNode, url: string) => {
-    const current = getBuildingImages(building);
-    const next = current.filter((u) => u !== url);
-    try {
-      await persistBuildingImages(building, next, next[0] ?? "");
-      showToast("success", "ลบรูปภาพเรียบร้อยแล้ว");
-    } catch (err) {
-      showToast("error", extractApiError(err, "ไม่สามารถลบรูปภาพได้"));
-    }
+    await confirm({
+      variant: "danger",
+      title: "ยืนยันการลบรูปภาพอาคาร",
+      description: `ต้องการลบรูปภาพนี้ออกจาก "${building.name}" ใช่หรือไม่?`,
+      confirmLabel: "ลบรูปภาพ",
+      cancelLabel: "ยกเลิก",
+      onConfirm: async () => {
+        const current = getBuildingImages(building);
+        const next = current.filter((u) => u !== url);
+        try {
+          await persistBuildingImages(building, next, next[0] ?? "");
+          showToast("success", "ลบรูปภาพเรียบร้อยแล้ว");
+        } catch (err) {
+          showToast("error", extractApiError(err, "ไม่สามารถลบรูปภาพได้"));
+          throw err;
+        }
+      },
+    });
   };
 
   const handleAddFloorCard = (e: React.FormEvent) => {
@@ -688,32 +701,173 @@ export default function AdminBuildingsWorkspacePage() {
     }
   };
 
-  const handleConfirmDelete = async () => {
-    if (!deleteTarget) return;
-    setIsDeleting(true);
-    try {
-      if (deleteTarget.kind === "building") {
-        await api.delete(`/api/admin/nodes/${deleteTarget.id}`);
-        if (selectedBuildingId === deleteTarget.id) {
-          setSelectedBuildingId(null);
-          setMobileDetailOpen(false);
-        }
-      } else if (deleteTarget.kind === "category") {
-        await api.delete(`/api/admin/categories/${deleteTarget.id}`);
-        if (selectedCatId === deleteTarget.id) setSelectedCatId("all");
-      } else if (deleteTarget.kind === "department") {
-        await api.delete(`/api/admin/departments/${deleteTarget.id}`);
-      } else if (deleteTarget.kind === "service_point") {
-        await api.delete(`/api/admin/service-points/${deleteTarget.id}`);
-      }
-      showToast("success", `ลบ "${deleteTarget.label}" เรียบร้อยแล้ว`);
-      setDeleteTarget(null);
-      await loadAll();
-    } catch (err) {
-      showToast("error", extractApiError(err, "ไม่สามารถลบรายการได้"));
-    } finally {
-      setIsDeleting(false);
+  // Capture initial modal JSON snapshot when opened (null -> object) for dirty-form tracking
+  useEffect(() => {
+    if (buildingModal && buildingInitRef.current === null) {
+      buildingInitRef.current = JSON.stringify(buildingModal);
+    } else if (!buildingModal) {
+      buildingInitRef.current = null;
     }
+  }, [buildingModal]);
+
+  useEffect(() => {
+    if (catModal && catInitRef.current === null) {
+      catInitRef.current = JSON.stringify(catModal);
+    } else if (!catModal) {
+      catInitRef.current = null;
+    }
+  }, [catModal]);
+
+  useEffect(() => {
+    if (deptModal && deptInitRef.current === null) {
+      deptInitRef.current = JSON.stringify(deptModal);
+    } else if (!deptModal) {
+      deptInitRef.current = null;
+    }
+  }, [deptModal]);
+
+  useEffect(() => {
+    if (spModal && spInitRef.current === null) {
+      spInitRef.current = JSON.stringify(spModal);
+    } else if (!spModal) {
+      spInitRef.current = null;
+    }
+  }, [spModal]);
+
+  const isBuildingModalDirty = Boolean(
+    buildingModal &&
+      buildingInitRef.current !== null &&
+      JSON.stringify(buildingModal) !== buildingInitRef.current
+  );
+  const isCatModalDirty = Boolean(
+    catModal &&
+      catInitRef.current !== null &&
+      JSON.stringify(catModal) !== catInitRef.current
+  );
+  const isDeptModalDirty = Boolean(
+    deptModal &&
+      deptInitRef.current !== null &&
+      JSON.stringify(deptModal) !== deptInitRef.current
+  );
+  const isSpModalDirty = Boolean(
+    spModal &&
+      spInitRef.current !== null &&
+      JSON.stringify(spModal) !== spInitRef.current
+  );
+
+  useUnsavedGuard("admin-workspace-form", {
+    isDirty:
+      isBuildingModalDirty ||
+      isCatModalDirty ||
+      isDeptModalDirty ||
+      isSpModalDirty,
+    title: "ยังไม่ได้บันทึกข้อมูลที่แก้ไข",
+    description:
+      "มีการแก้ไขข้อมูลอาคาร แผนก หรือจุดบริการค้างอยู่ หากออกจากหน้านี้ข้อมูลที่ยังไม่บันทึกจะสูญหาย",
+    confirmLabel: "ออกโดยไม่บันทึก",
+    cancelLabel: "อยู่ต่อเพื่อบันทึก",
+  });
+
+  const handleCloseBuildingModal = async () => {
+    if (isBuildingModalDirty) {
+      const ok = await confirm({
+        variant: "warning",
+        title: "ยังไม่ได้บันทึกข้อมูลอาคาร",
+        description:
+          "มีการแก้ไขข้อมูลหรือรูปภาพอาคารค้างอยู่ ต้องการปิดหน้าต่างโดยไม่บันทึกใช่หรือไม่?",
+        confirmLabel: "ปิดโดยไม่บันทึก",
+        cancelLabel: "แก้ไขต่อ",
+      });
+      if (!ok) return;
+    }
+    setBuildingModal(null);
+  };
+
+  const handleCloseCatModal = async () => {
+    if (isCatModalDirty) {
+      const ok = await confirm({
+        variant: "warning",
+        title: "ยังไม่ได้บันทึกหมวดหมู่",
+        description: "ต้องการปิดหน้าต่างโดยไม่บันทึกการแก้ไขหมวดหมู่ใช่หรือไม่?",
+        confirmLabel: "ปิดโดยไม่บันทึก",
+        cancelLabel: "แก้ไขต่อ",
+      });
+      if (!ok) return;
+    }
+    setCatModal(null);
+  };
+
+  const handleCloseDeptModal = async () => {
+    if (isDeptModalDirty) {
+      const ok = await confirm({
+        variant: "warning",
+        title: "ยังไม่ได้บันทึกข้อมูลแผนก/ห้อง",
+        description: "ต้องการปิดหน้าต่างโดยไม่บันทึกการแก้ไขแผนกใช่หรือไม่?",
+        confirmLabel: "ปิดโดยไม่บันทึก",
+        cancelLabel: "แก้ไขต่อ",
+      });
+      if (!ok) return;
+    }
+    setDeptModal(null);
+  };
+
+  const handleCloseSpModal = async () => {
+    if (isSpModalDirty) {
+      const ok = await confirm({
+        variant: "warning",
+        title: "ยังไม่ได้บันทึกจุดบริการ",
+        description: "ต้องการปิดหน้าต่างโดยไม่บันทึกการแก้ไขจุดบริการใช่หรือไม่?",
+        confirmLabel: "ปิดโดยไม่บันทึก",
+        cancelLabel: "แก้ไขต่อ",
+      });
+      if (!ok) return;
+    }
+    setSpModal(null);
+  };
+
+  const requestDeleteTarget = async (target: {
+    kind: "building" | "category" | "department" | "service_point";
+    id: number;
+    label: string;
+  }) => {
+    const kindText =
+      target.kind === "building"
+        ? "อาคาร"
+        : target.kind === "category"
+        ? "หมวดหมู่"
+        : target.kind === "department"
+        ? "ห้อง/แผนก"
+        : "จุดบริการ";
+    await confirm({
+      variant: "danger",
+      title: `ยืนยันการลบ${kindText}`,
+      description: `ต้องการลบ${kindText} "${target.label}" ออกจากระบบใช่หรือไม่? (สามารถย้อนกลับได้ในหน้าประวัติการแก้ไข)`,
+      confirmLabel: "ยืนยันการลบ",
+      cancelLabel: "ยกเลิก",
+      onConfirm: async () => {
+        try {
+          if (target.kind === "building") {
+            await api.delete(`/api/admin/nodes/${target.id}`);
+            if (selectedBuildingId === target.id) {
+              setSelectedBuildingId(null);
+              setMobileDetailOpen(false);
+            }
+          } else if (target.kind === "category") {
+            await api.delete(`/api/admin/categories/${target.id}`);
+            if (selectedCatId === target.id) setSelectedCatId("all");
+          } else if (target.kind === "department") {
+            await api.delete(`/api/admin/departments/${target.id}`);
+          } else if (target.kind === "service_point") {
+            await api.delete(`/api/admin/service-points/${target.id}`);
+          }
+          showToast("success", `ลบ "${target.label}" เรียบร้อยแล้ว`);
+          await loadAll();
+        } catch (err) {
+          showToast("error", extractApiError(err, "ไม่สามารถลบรายการได้"));
+          throw err;
+        }
+      },
+    });
   };
 
   const selectedCatObj =
@@ -825,7 +979,7 @@ export default function AdminBuildingsWorkspacePage() {
                       <button
                         type="button"
                         onClick={() =>
-                          setDeleteTarget({
+                          requestDeleteTarget({
                             kind: "category",
                             id: selectedCatObj.id,
                             label: selectedCatObj.name,
@@ -1101,7 +1255,7 @@ export default function AdminBuildingsWorkspacePage() {
                             <button
                               type="button"
                               onClick={() =>
-                                setDeleteTarget({
+                                requestDeleteTarget({
                                   kind: "building",
                                   id: selectedBuilding.id,
                                   label: selectedBuilding.name,
@@ -1433,7 +1587,7 @@ export default function AdminBuildingsWorkspacePage() {
                                             <button
                                               type="button"
                                               onClick={() =>
-                                                setDeleteTarget({
+                                                requestDeleteTarget({
                                                   kind: "department",
                                                   id: dept.id,
                                                   label: `${dept.name} (${floor})`,
@@ -1643,7 +1797,7 @@ export default function AdminBuildingsWorkspacePage() {
                     <button
                       type="button"
                       onClick={() =>
-                        setDeleteTarget({
+                        requestDeleteTarget({
                           kind: "service_point",
                           id: sp.id,
                           label: sp.name,
@@ -1675,7 +1829,7 @@ export default function AdminBuildingsWorkspacePage() {
               </h3>
               <button
                 type="button"
-                onClick={() => setBuildingModal(null)}
+                onClick={handleCloseBuildingModal}
                 className="w-8 h-8 rounded-lg hover:bg-slate-100 text-slate-500 flex items-center justify-center cursor-pointer"
               >
                 <X className="w-4 h-4" />
@@ -1883,7 +2037,7 @@ export default function AdminBuildingsWorkspacePage() {
             <div className="px-5 py-3.5 border-t border-slate-100 flex justify-end gap-2 sticky bottom-0 bg-white">
               <button
                 type="button"
-                onClick={() => setBuildingModal(null)}
+                onClick={handleCloseBuildingModal}
                 className="min-h-[40px] px-4 rounded-xl border border-slate-200 text-xs font-bold text-slate-600 hover:bg-slate-50 cursor-pointer"
               >
                 ยกเลิก
@@ -1914,7 +2068,7 @@ export default function AdminBuildingsWorkspacePage() {
               </h3>
               <button
                 type="button"
-                onClick={() => setCatModal(null)}
+                onClick={handleCloseCatModal}
                 className="w-8 h-8 rounded-lg hover:bg-slate-100 text-slate-500 flex items-center justify-center cursor-pointer"
               >
                 <X className="w-4 h-4" />
@@ -2018,7 +2172,7 @@ export default function AdminBuildingsWorkspacePage() {
             <div className="px-5 py-3.5 border-t border-slate-100 flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setCatModal(null)}
+                onClick={handleCloseCatModal}
                 className="min-h-[40px] px-4 rounded-xl border border-slate-200 text-xs font-bold text-slate-600 cursor-pointer"
               >
                 ยกเลิก
@@ -2049,7 +2203,7 @@ export default function AdminBuildingsWorkspacePage() {
               </h3>
               <button
                 type="button"
-                onClick={() => setDeptModal(null)}
+                onClick={handleCloseDeptModal}
                 className="w-8 h-8 rounded-lg hover:bg-slate-100 text-slate-500 flex items-center justify-center cursor-pointer"
               >
                 <X className="w-4 h-4" />
@@ -2142,7 +2296,7 @@ export default function AdminBuildingsWorkspacePage() {
             <div className="px-5 py-3.5 border-t border-slate-100 flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setDeptModal(null)}
+                onClick={handleCloseDeptModal}
                 className="min-h-[40px] px-4 rounded-xl border border-slate-200 text-xs font-bold text-slate-600 cursor-pointer"
               >
                 ยกเลิก
@@ -2173,7 +2327,7 @@ export default function AdminBuildingsWorkspacePage() {
               </h3>
               <button
                 type="button"
-                onClick={() => setSpModal(null)}
+                onClick={handleCloseSpModal}
                 className="w-8 h-8 rounded-lg hover:bg-slate-100 text-slate-500 flex items-center justify-center cursor-pointer"
               >
                 <X className="w-4 h-4" />
@@ -2279,7 +2433,7 @@ export default function AdminBuildingsWorkspacePage() {
             <div className="px-5 py-3.5 border-t border-slate-100 flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setSpModal(null)}
+                onClick={handleCloseSpModal}
                 className="min-h-[40px] px-4 rounded-xl border border-slate-200 text-xs font-bold text-slate-600 cursor-pointer"
               >
                 ยกเลิก
@@ -2294,48 +2448,6 @@ export default function AdminBuildingsWorkspacePage() {
               </button>
             </div>
           </form>
-        </div>
-      )}
-
-      {/* ==================== MODAL: CONFIRM DELETE ==================== */}
-      {deleteTarget && (
-        <div className="fixed inset-0 z-[850] bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="w-full max-w-sm rounded-2xl bg-white shadow-2xl border border-slate-200 p-5 space-y-4">
-            <div className="flex items-start gap-3">
-              <div className="w-10 h-10 rounded-xl bg-rose-50 text-[#BE123C] flex items-center justify-center shrink-0">
-                <Trash2 className="w-5 h-5" />
-              </div>
-              <div>
-                <h3 className="font-heading text-base font-bold text-[#0F172A]">
-                  ยืนยันการลบข้อมูล
-                </h3>
-                <p className="text-xs text-slate-600 mt-1 leading-relaxed">
-                  ต้องการลบ &ldquo;{deleteTarget.label}&rdquo; ใช่หรือไม่?
-                  (สามารถย้อนกลับได้ในหน้าประวัติการแก้ไข)
-                </p>
-              </div>
-            </div>
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setDeleteTarget(null)}
-                className="min-h-[38px] px-4 rounded-xl border border-slate-200 text-xs font-bold text-slate-600 cursor-pointer"
-              >
-                ยกเลิก
-              </button>
-              <button
-                type="button"
-                disabled={isDeleting}
-                onClick={handleConfirmDelete}
-                className="min-h-[38px] px-4 rounded-xl bg-[#BE123C] hover:bg-rose-800 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-              >
-                {isDeleting && (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                )}
-                <span>ยืนยันลบ</span>
-              </button>
-            </div>
-          </div>
         </div>
       )}
     </div>

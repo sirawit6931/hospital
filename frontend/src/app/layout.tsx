@@ -1,5 +1,7 @@
 import type { Metadata, Viewport } from "next";
 import { Prompt, Sarabun } from "next/font/google";
+import { ConfirmDialogProvider } from "@/components/providers/ConfirmDialogProvider";
+import { UnsavedChangesProvider } from "@/components/providers/UnsavedChangesProvider";
 import "./globals.css";
 
 const sarabun = Sarabun({
@@ -45,7 +47,9 @@ export default function RootLayout({
       className={`${sarabun.variable} ${prompt.variable} h-full antialiased`}
     >
       <body className="min-h-full bg-[#F8FAFC] text-[#0F172A] font-sans selection:bg-teal-100 selection:text-teal-900">
-        {children}
+        <ConfirmDialogProvider>
+          <UnsavedChangesProvider>{children}</UnsavedChangesProvider>
+        </ConfirmDialogProvider>
       </body>
     </html>
   );

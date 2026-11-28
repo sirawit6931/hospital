@@ -14,6 +14,7 @@ import {
   X,
 } from "lucide-react";
 import { api, extractApiError, type AuditLog } from "@/lib/api";
+import { useConfirm } from "@/components/providers/ConfirmDialogProvider";
 
 function getActionBadgeClass(actionType: string): string {
   switch (actionType) {
@@ -67,12 +68,11 @@ function formatThaiTimestamp(iso: string): string {
 }
 
 export default function AdminHistoryPage() {
+  const confirm = useConfirm();
   const [logs, setLogs] = useState<AuditLog[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [searchText, setSearchText] = useState("");
   const [selectedDate, setSelectedDate] = useState("");
-  const [rollbackTarget, setRollbackTarget] = useState<AuditLog | null>(null);
-  const [isRollingBack, setIsRollingBack] = useState(false);
 
   const [toast, setToast] = useState<{
     type: "success" | "error";
@@ -110,19 +110,24 @@ export default function AdminHistoryPage() {
     return () => clearTimeout(timer);
   }, [fetchLogs]);
 
-  const handleConfirmRollback = async () => {
-    if (!rollbackTarget) return;
-    setIsRollingBack(true);
-    try {
-      await api.post(`/api/admin/audit-logs/${rollbackTarget.id}/rollback`);
-      showToast("success", "ย้อนกลับค่าเดิมเรียบร้อยแล้ว");
-      setRollbackTarget(null);
-      await fetchLogs();
-    } catch (err) {
-      showToast("error", extractApiError(err, "ไม่สามารถย้อนกลับค่าเดิมได้"));
-    } finally {
-      setIsRollingBack(false);
-    }
+  const handleRequestRollback = async (item: AuditLog) => {
+    await confirm({
+      variant: "danger",
+      title: "ยืนยันการย้อนกลับค่าเดิม (Rollback)",
+      description: `ต้องการย้อนกลับรายการ "${item.action_label}" ของ "${item.target_title}" กลับไปยังสถานะก่อนหน้าใช่หรือไม่? การเปลี่ยนแปลงล่าสุดของรายการนี้จะถูกแทนที่ด้วยค่าเดิม`,
+      confirmLabel: "ยืนยันย้อนกลับ",
+      cancelLabel: "ยกเลิก",
+      onConfirm: async () => {
+        try {
+          await api.post(`/api/admin/audit-logs/${item.id}/rollback`);
+          showToast("success", "ย้อนกลับค่าเดิมเรียบร้อยแล้ว");
+          await fetchLogs();
+        } catch (err) {
+          showToast("error", extractApiError(err, "ไม่สามารถย้อนกลับค่าเดิมได้"));
+          throw err;
+        }
+      },
+    });
   };
 
   return (
@@ -279,8 +284,8 @@ export default function AdminHistoryPage() {
                     {canRollback ? (
                       <button
                         type="button"
-                        onClick={() => setRollbackTarget(item)}
-                        className="min-h-[34px] px-3 rounded-xl bg-white hover:bg-teal-50 border border-slate-200 hover:border-teal-300 text-xs font-bold text-slate-700 hover:text-[#0F766E] inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                        onClick={() => handleRequestRollback(item)}
+                        className="min-h-[34px] px-3 rounded-xl bg-white hover:bg-rose-50 border border-slate-200 hover:border-rose-300 text-xs font-bold text-slate-700 hover:text-[#BE123C] inline-flex items-center gap-1.5 transition-colors cursor-pointer"
                       >
                         <RotateCcw className="w-3.5 h-3.5" />
                         <span>ย้อนกลับค่าเดิม</span>
@@ -297,52 +302,6 @@ export default function AdminHistoryPage() {
           </div>
         )}
       </div>
-
-      {/* Confirm Rollback Modal */}
-      {rollbackTarget && (
-        <div className="fixed inset-0 z-[850] bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="w-full max-w-sm rounded-2xl bg-white shadow-2xl border border-slate-200 p-5 space-y-4">
-            <div className="flex items-start gap-3">
-              <div className="w-10 h-10 rounded-xl bg-teal-50 text-[#0F766E] flex items-center justify-center shrink-0">
-                <RotateCcw className="w-5 h-5" />
-              </div>
-              <div>
-                <h3 className="font-heading text-base font-bold text-[#0F172A]">
-                  ยืนยันการย้อนกลับค่าเดิม
-                </h3>
-                <p className="text-xs text-slate-600 mt-1 leading-relaxed">
-                  ต้องการย้อนกลับรายการ &ldquo;{rollbackTarget.action_label}
-                  &rdquo; ของ{" "}
-                  <strong className="text-slate-800">
-                    {rollbackTarget.target_title}
-                  </strong>{" "}
-                  กลับไปยังสถานะก่อนหน้าใช่หรือไม่?
-                </p>
-              </div>
-            </div>
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setRollbackTarget(null)}
-                className="min-h-[38px] px-4 rounded-xl border border-slate-200 text-xs font-bold text-slate-600 cursor-pointer"
-              >
-                ยกเลิก
-              </button>
-              <button
-                type="button"
-                disabled={isRollingBack}
-                onClick={handleConfirmRollback}
-                className="min-h-[38px] px-4 rounded-xl bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-              >
-                {isRollingBack && (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                )}
-                <span>ยืนยันย้อนกลับ</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 }
