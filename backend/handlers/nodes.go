@@ -17,6 +17,7 @@ import (
 
 type nodeRequest struct {
 	Name           string    `json:"name"`
+	NameEn         *string   `json:"name_en"`
 	IsBuilding     bool      `json:"is_building"`
 	NodeType       string    `json:"node_type"`
 	Floor          string    `json:"floor"`
@@ -148,14 +149,14 @@ func SearchBuildings(c *gin.Context) {
 	if q != "" {
 		pattern := "%" + q + "%"
 		query = query.Where(
-			`name ILIKE ? OR COALESCE(keywords, '') ILIKE ? OR COALESCE(indoor_guide, '') ILIKE ?
+			`name ILIKE ? OR COALESCE(name_en, '') ILIKE ? OR COALESCE(keywords, '') ILIKE ? OR COALESCE(indoor_guide, '') ILIKE ?
 			 OR COALESCE(building_code, '') ILIKE ? OR COALESCE(badge_label, '') ILIKE ?
 			 OR EXISTS (
 				SELECT 1 FROM departments d
 				WHERE d.node_id = map_nodes.id
 				  AND (d.name ILIKE ? OR COALESCE(d.keywords, '') ILIKE ? OR COALESCE(d.floor, '') ILIKE ?)
 			 )`,
-			pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern,
+			pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern,
 		)
 	}
 
@@ -252,6 +253,10 @@ func CreateNode(c *gin.Context) {
 		return
 	}
 
+	nameEn := ""
+	if req.NameEn != nil {
+		nameEn = strings.TrimSpace(*req.NameEn)
+	}
 	buildingCode := ""
 	if req.BuildingCode != nil {
 		buildingCode = strings.TrimSpace(*req.BuildingCode)
@@ -283,12 +288,13 @@ func CreateNode(c *gin.Context) {
 
 	var created models.MapNode
 	err = config.DB.Raw(`
-		INSERT INTO map_nodes (version_id, name, is_building, node_type, floor, building_node_id, building_code, badge_label, floor_range, service_status, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, geom)
-		VALUES (?, ?, ?, ?, ?, NULLIF(?, 0), ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ST_SetSRID(ST_MakePoint(?, ?), 4326))
-		RETURNING id, version_id, name, is_building, node_type, floor, building_node_id, building_code, badge_label, floor_range, service_status, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, created_at
+		INSERT INTO map_nodes (version_id, name, name_en, is_building, node_type, floor, building_node_id, building_code, badge_label, floor_range, service_status, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, geom)
+		VALUES (?, ?, ?, ?, ?, ?, NULLIF(?, 0), ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ST_SetSRID(ST_MakePoint(?, ?), 4326))
+		RETURNING id, version_id, name, name_en, is_building, node_type, floor, building_node_id, building_code, badge_label, floor_range, service_status, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, created_at
 	`,
 		versionID,
 		strings.TrimSpace(req.Name),
+		nameEn,
 		req.IsBuilding,
 		nodeType,
 		strings.TrimSpace(req.Floor),
@@ -392,6 +398,10 @@ func UpdateNode(c *gin.Context) {
 		return
 	}
 
+	nextNameEn := before.NameEn
+	if req.NameEn != nil {
+		nextNameEn = strings.TrimSpace(*req.NameEn)
+	}
 	nextCode := before.BuildingCode
 	if req.BuildingCode != nil {
 		nextCode = strings.TrimSpace(*req.BuildingCode)
@@ -449,6 +459,7 @@ func UpdateNode(c *gin.Context) {
 		result := tx.Raw(`
 			UPDATE map_nodes
 			SET name = ?,
+			    name_en = ?,
 			    is_building = ?,
 			    node_type = ?,
 			    floor = ?,
@@ -466,9 +477,10 @@ func UpdateNode(c *gin.Context) {
 			    lng = ?,
 			    geom = ST_SetSRID(ST_MakePoint(?, ?), 4326)
 			WHERE id = ?
-			RETURNING id, version_id, name, is_building, node_type, floor, building_node_id, building_code, badge_label, floor_range, service_status, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, created_at
+			RETURNING id, version_id, name, name_en, is_building, node_type, floor, building_node_id, building_code, badge_label, floor_range, service_status, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, created_at
 		`,
 			strings.TrimSpace(req.Name),
+			nextNameEn,
 			req.IsBuilding,
 			nodeType,
 			strings.TrimSpace(req.Floor),

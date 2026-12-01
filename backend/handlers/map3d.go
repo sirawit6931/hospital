@@ -484,7 +484,20 @@ func SaveMap3DOverrides(c *gin.Context) {
 				true,
 			).First(&before).Error; err != nil {
 				if errors.Is(err, gorm.ErrRecordNotFound) {
-					invalidLinkedNode = true
+					// Stale linked_node_id (e.g., building deleted or from another version):
+					// gracefully unlink it instead of blocking the entire 3D map save!
+					for k, ov := range payload.Overrides {
+						if ov.LinkedNodeID != nil && *ov.LinkedNodeID == update.NodeID {
+							ov.LinkedNodeID = nil
+							payload.Overrides[k] = ov
+						}
+					}
+					for i := range payload.CustomParts {
+						if payload.CustomParts[i].LinkedNodeID != nil && *payload.CustomParts[i].LinkedNodeID == update.NodeID {
+							payload.CustomParts[i].LinkedNodeID = nil
+						}
+					}
+					continue
 				}
 				return err
 			}

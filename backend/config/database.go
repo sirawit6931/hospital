@@ -509,6 +509,7 @@ func MigrateAndSeedAdminTables() error {
 	// 1. Non-destructive column additions on map_nodes, map_edges, and survey_tracks
 	alterStatements := []string{
 		`ALTER TABLE map_nodes ADD COLUMN IF NOT EXISTS version_id INTEGER`,
+		`ALTER TABLE map_nodes ADD COLUMN IF NOT EXISTS name_en TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE map_nodes ADD COLUMN IF NOT EXISTS node_type VARCHAR(40) NOT NULL DEFAULT 'junction'`,
 		`ALTER TABLE map_nodes ADD COLUMN IF NOT EXISTS floor VARCHAR(40) NOT NULL DEFAULT ''`,
 		`ALTER TABLE map_nodes ADD COLUMN IF NOT EXISTS building_node_id INTEGER REFERENCES map_nodes(id) ON DELETE SET NULL`,
@@ -737,13 +738,41 @@ func MigrateAndSeedAdminTables() error {
 		}
 	}
 
-	// 7. Non-destructive backfill for existing buildings (building_code, badge_label, floor_range, service_status, category_id)
-	if err := backfillBuildingMetadata(); err != nil {
+	// 6.5 Create system_migrations table so one-time seed/relocation migrations never overwrite admin edits on restart
+	if err := DB.Exec(`
+		CREATE TABLE IF NOT EXISTS system_migrations (
+			key TEXT PRIMARY KEY,
+			applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+		);
+	`).Error; err != nil {
+		return fmt.Errorf("failed to create system_migrations table: %w", err)
+	}
+
+	runOnceMigration := func(key string, fn func() error) error {
+		var exists int64
+		if err := DB.Raw(`SELECT COUNT(*) FROM system_migrations WHERE key = ?`, key).Scan(&exists).Error; err != nil {
+			return err
+		}
+		if exists > 0 {
+			return nil
+		}
+		if err := fn(); err != nil {
+			return err
+		}
+		if err := DB.Exec(`INSERT INTO system_migrations (key) VALUES (?) ON CONFLICT (key) DO NOTHING`, key).Error; err != nil {
+			return err
+		}
+		log.Printf("Applied one-time migration: %s", key)
+		return nil
+	}
+
+	// 7. One-time backfill for existing buildings (building_code, badge_label, floor_range, service_status, category_id)
+	if err := runOnceMigration("backfill_building_metadata_v1", backfillBuildingMetadata); err != nil {
 		log.Printf("Warning: failed to backfill building metadata: %v", err)
 	}
 
-	// 8. Apply latest hospital building name updates, department relocations to ตึก 10 ชั้น (ตึกร่มเย็น), and public notice
-	if err := applyLatestHospitalRelocations(); err != nil {
+	// 8. One-time hospital building name updates, department relocations to ตึก 10 ชั้น (ตึกร่มเย็น), and public notice
+	if err := runOnceMigration("apply_latest_hospital_relocations_v1", applyLatestHospitalRelocations); err != nil {
 		log.Printf("Warning: failed to apply hospital relocations: %v", err)
 	}
 

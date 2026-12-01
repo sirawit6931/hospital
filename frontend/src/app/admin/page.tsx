@@ -462,6 +462,7 @@ export default function AdminBuildingsWorkspacePage() {
   const [editorIsNew, setEditorIsNew] = useState(false);
   const [editorDraft, setEditorDraft] = useState<{
     name: string;
+    name_en: string;
     building_code: string;
     badge_label: string;
     floor_range: string;
@@ -471,6 +472,7 @@ export default function AdminBuildingsWorkspacePage() {
     indoor_guide: string;
   }>({
     name: "",
+    name_en: "",
     building_code: "",
     badge_label: "",
     floor_range: "",
@@ -599,6 +601,7 @@ export default function AdminBuildingsWorkspacePage() {
         setEditorIsNew(false);
         setEditorDraft({
           name: building.name || "",
+          name_en: building.name_en || "",
           building_code: building.building_code || "",
           badge_label: building.badge_label || "",
           floor_range: building.floor_range || "",
@@ -615,6 +618,7 @@ export default function AdminBuildingsWorkspacePage() {
         setEditorIsNew(true);
         setEditorDraft({
           name: "",
+          name_en: "",
           building_code: "",
           badge_label: "",
           floor_range: "",
@@ -646,6 +650,7 @@ export default function AdminBuildingsWorkspacePage() {
       if (editorIsNew) {
         const res = await api.post<MapNode>("/api/admin/nodes", {
           name: trimmedName,
+          name_en: editorDraft.name_en.trim(),
           is_building: true,
           node_type: "building",
           building_code: editorDraft.building_code.trim(),
@@ -674,6 +679,7 @@ export default function AdminBuildingsWorkspacePage() {
           `/api/admin/nodes/${selectedBuilding.id}`,
           {
             name: trimmedName,
+            name_en: editorDraft.name_en.trim(),
             is_building: true,
             building_code: editorDraft.building_code.trim(),
             badge_label: editorDraft.badge_label.trim(),
@@ -2134,7 +2140,7 @@ export default function AdminBuildingsWorkspacePage() {
 
                   <div className="space-y-1">
                     <label className="block text-xs font-bold text-slate-700">
-                      ชื่ออาคาร <span className="text-[#BE123C]">*</span>
+                      ชื่ออาคาร (ไทย) <span className="text-[#BE123C]">*</span>
                     </label>
                     <input
                       type="text"
@@ -2148,6 +2154,24 @@ export default function AdminBuildingsWorkspacePage() {
                       }
                       placeholder="เช่น อาคารผู้ป่วยนอกและอุบัติเหตุฉุกเฉิน"
                       className="w-full min-h-[42px] px-3.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:border-[#0F766E] focus:ring-2 focus:ring-[#0F766E]/20"
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="block text-xs font-bold text-slate-700">
+                      ชื่อภาษาอังกฤษ (name_en — ไม่บังคับ)
+                    </label>
+                    <input
+                      type="text"
+                      value={editorDraft.name_en}
+                      onChange={(e) =>
+                        setEditorDraft((prev) => ({
+                          ...prev,
+                          name_en: e.target.value,
+                        }))
+                      }
+                      placeholder="เว้นว่างไว้เพื่อใช้พจนานุกรม / แปลอัตโนมัติในโหมด EN"
+                      className="w-full min-h-[40px] px-3.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:border-[#0F766E] focus:ring-2 focus:ring-[#0F766E]/20"
                     />
                   </div>
 
