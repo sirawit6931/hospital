@@ -131,7 +131,7 @@ export default function AdminHistoryPage() {
   };
 
   return (
-    <div className="min-h-full bg-[#F8FAFC] pb-20 md:pb-8">
+    <div className="h-full min-h-0 overflow-hidden bg-[#F8FAFC] pb-20 md:pb-8 flex flex-col">
       {toast && (
         <div
           className={`fixed top-4 right-4 z-[900] max-w-sm rounded-2xl px-4 py-3 shadow-lg border flex items-center gap-2.5 text-sm font-semibold ${toast.type === "success"
@@ -148,9 +148,9 @@ export default function AdminHistoryPage() {
         </div>
       )}
 
-      <div className="max-w-4xl mx-auto px-4 sm:px-6 py-4 sm:py-6 space-y-4">
+      <div className="w-full max-w-4xl mx-auto px-4 sm:px-6 py-4 sm:py-6 space-y-4 flex-1 min-h-0 flex flex-col">
         {/* Header */}
-        <div className="flex items-center justify-between gap-3">
+        <div className="flex items-center justify-between gap-3 shrink-0">
           <div>
             <h1 className="font-heading text-xl sm:text-2xl font-bold text-[#0F172A]">
               ประวัติการแก้ไข
@@ -170,7 +170,7 @@ export default function AdminHistoryPage() {
         </div>
 
         {/* Search & Date Filter Bar (matches Image 2 right) */}
-        <div className="rounded-2xl bg-white border border-slate-200 p-3.5 shadow-xs space-y-2.5">
+        <div className="rounded-2xl bg-white border border-slate-200 p-3.5 shadow-xs space-y-2.5 shrink-0">
           <div className="relative">
             <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
             <input
@@ -215,92 +215,94 @@ export default function AdminHistoryPage() {
         </div>
 
         {/* Audit Log Timeline Cards */}
-        {isLoading ? (
-          <div className="rounded-2xl bg-white border border-slate-200 p-12 flex flex-col items-center justify-center gap-2 text-slate-500">
-            <Loader2 className="w-7 h-7 animate-spin text-[#0F766E]" />
-            <span className="text-sm font-medium">
-              กำลังโหลดประวัติการแก้ไข...
-            </span>
-          </div>
-        ) : logs.length === 0 ? (
-          <div className="rounded-2xl bg-white border border-slate-200 p-12 text-center space-y-2">
-            <History className="w-10 h-10 text-slate-300 mx-auto" />
-            <p className="font-heading text-sm font-bold text-slate-700">
-              ยังไม่มีประวัติการแก้ไขที่ตรงกับเงื่อนไข
-            </p>
-            <p className="text-xs text-slate-500">
-              เมื่อมีการแก้ไขข้อมูลตึก แผนก หมวดหมู่ หรือแผนที่ 3D
-              รายการจะถูกบันทึกไว้ที่นี่โดยอัตโนมัติ
-            </p>
-          </div>
-        ) : (
-          <div className="space-y-3">
-            {logs.map((item) => {
-              const canRollback =
-                !item.is_rolled_back && item.action_type !== "rollback";
-              return (
-                <article
-                  key={item.id}
-                  className="rounded-2xl bg-white border border-slate-200 p-4 shadow-xs space-y-2.5"
-                >
-                  {/* Top Row: Action Label + Timestamp */}
-                  <div className="flex items-center justify-between gap-2">
-                    <span
-                      className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${getActionBadgeClass(
-                        item.action_type
-                      )}`}
-                    >
-                      {item.action_label}
-                    </span>
-                    <span className="text-xs font-medium text-slate-500">
-                      {formatThaiTimestamp(item.created_at)}
-                    </span>
-                  </div>
-
-                  {/* Target Row: Short Badge + Title */}
-                  <div className="flex items-center gap-2 flex-wrap">
-                    {item.badge_text && (
-                      <span className="px-2 py-0.5 rounded-md bg-slate-100 text-[11px] font-bold text-slate-700">
-                        {item.badge_text}
+        <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain pb-2">
+          {isLoading ? (
+            <div className="rounded-2xl bg-white border border-slate-200 p-12 flex flex-col items-center justify-center gap-2 text-slate-500">
+              <Loader2 className="w-7 h-7 animate-spin text-[#0F766E]" />
+              <span className="text-sm font-medium">
+                กำลังโหลดประวัติการแก้ไข...
+              </span>
+            </div>
+          ) : logs.length === 0 ? (
+            <div className="rounded-2xl bg-white border border-slate-200 p-12 text-center space-y-2">
+              <History className="w-10 h-10 text-slate-300 mx-auto" />
+              <p className="font-heading text-sm font-bold text-slate-700">
+                ยังไม่มีประวัติการแก้ไขที่ตรงกับเงื่อนไข
+              </p>
+              <p className="text-xs text-slate-500">
+                เมื่อมีการแก้ไขข้อมูลตึก แผนก หมวดหมู่ หรือแผนที่ 3D
+                รายการจะถูกบันทึกไว้ที่นี่โดยอัตโนมัติ
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {logs.map((item) => {
+                const canRollback =
+                  !item.is_rolled_back && item.action_type !== "rollback";
+                return (
+                  <article
+                    key={item.id}
+                    className="rounded-2xl bg-white border border-slate-200 p-4 shadow-xs space-y-2.5"
+                  >
+                    {/* Top Row: Action Label + Timestamp */}
+                    <div className="flex items-center justify-between gap-2">
+                      <span
+                        className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${getActionBadgeClass(
+                          item.action_type
+                        )}`}
+                      >
+                        {item.action_label}
                       </span>
-                    )}
-                    <h2 className="font-heading text-[15px] font-bold text-[#0F172A]">
-                      {item.target_title}
-                    </h2>
-                  </div>
-
-                  {/* Change Summary */}
-                  <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">
-                    {item.summary}
-                  </p>
-
-                  {/* Footer: Actor + Rollback Button */}
-                  <div className="pt-2 border-t border-slate-100 flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 text-xs text-slate-500 font-medium">
-                      <User className="w-3.5 h-3.5 text-slate-400" />
-                      <span>{item.actor_name}</span>
+                      <span className="text-xs font-medium text-slate-500">
+                        {formatThaiTimestamp(item.created_at)}
+                      </span>
                     </div>
 
-                    {canRollback ? (
-                      <button
-                        type="button"
-                        onClick={() => handleRequestRollback(item)}
-                        className="min-h-[34px] px-3 rounded-xl bg-white hover:bg-rose-50 border border-slate-200 hover:border-rose-300 text-xs font-bold text-slate-700 hover:text-[#BE123C] inline-flex items-center gap-1.5 transition-colors cursor-pointer"
-                      >
-                        <RotateCcw className="w-3.5 h-3.5" />
-                        <span>ย้อนกลับค่าเดิม</span>
-                      </button>
-                    ) : item.is_rolled_back ? (
-                      <span className="px-2.5 py-1 rounded-lg bg-slate-100 text-[11px] font-semibold text-slate-500">
-                        ย้อนกลับค่าเดิมแล้ว
-                      </span>
-                    ) : null}
-                  </div>
-                </article>
-              );
-            })}
-          </div>
-        )}
+                    {/* Target Row: Short Badge + Title */}
+                    <div className="flex items-center gap-2 flex-wrap">
+                      {item.badge_text && (
+                        <span className="px-2 py-0.5 rounded-md bg-slate-100 text-[11px] font-bold text-slate-700">
+                          {item.badge_text}
+                        </span>
+                      )}
+                      <h2 className="font-heading text-[15px] font-bold text-[#0F172A]">
+                        {item.target_title}
+                      </h2>
+                    </div>
+
+                    {/* Change Summary */}
+                    <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">
+                      {item.summary}
+                    </p>
+
+                    {/* Footer: Actor + Rollback Button */}
+                    <div className="pt-2 border-t border-slate-100 flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 text-xs text-slate-500 font-medium">
+                        <User className="w-3.5 h-3.5 text-slate-400" />
+                        <span>{item.actor_name}</span>
+                      </div>
+
+                      {canRollback ? (
+                        <button
+                          type="button"
+                          onClick={() => handleRequestRollback(item)}
+                          className="min-h-[34px] px-3 rounded-xl bg-white hover:bg-rose-50 border border-slate-200 hover:border-rose-300 text-xs font-bold text-slate-700 hover:text-[#BE123C] inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          <span>ย้อนกลับค่าเดิม</span>
+                        </button>
+                      ) : item.is_rolled_back ? (
+                        <span className="px-2.5 py-1 rounded-lg bg-slate-100 text-[11px] font-semibold text-slate-500">
+                          ย้อนกลับค่าเดิมแล้ว
+                        </span>
+                      ) : null}
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );

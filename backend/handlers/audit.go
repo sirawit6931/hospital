@@ -185,11 +185,14 @@ func RollbackAuditLog(c *gin.Context) {
 				}
 				if isDelete {
 					if err := tx.Exec(`
-						INSERT INTO map_nodes (id, version_id, name, is_building, building_code, badge_label, floor_range, service_status, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, geom)
-						VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ST_SetSRID(ST_MakePoint(?, ?), 4326))
+						INSERT INTO map_nodes (id, version_id, name, is_building, node_type, floor, building_node_id, building_code, badge_label, floor_range, service_status, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, geom)
+						VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ST_SetSRID(ST_MakePoint(?, ?), 4326))
 						ON CONFLICT (id) DO UPDATE SET
 							name = EXCLUDED.name,
 							is_building = EXCLUDED.is_building,
+							node_type = EXCLUDED.node_type,
+							floor = EXCLUDED.floor,
+							building_node_id = EXCLUDED.building_node_id,
 							building_code = EXCLUDED.building_code,
 							badge_label = EXCLUDED.badge_label,
 							floor_range = EXCLUDED.floor_range,
@@ -204,6 +207,7 @@ func RollbackAuditLog(c *gin.Context) {
 							geom = EXCLUDED.geom
 					`,
 						before.ID, before.VersionID, before.Name, before.IsBuilding,
+						before.NodeType, before.Floor, before.BuildingNodeID,
 						before.BuildingCode, before.BadgeLabel, before.FloorRange, before.ServiceStatus, before.CategoryID,
 						before.Keywords, before.IndoorGuide, before.ImageURL, beforeImgJSON, before.Lat, before.Lng, before.Lng, before.Lat,
 					).Error; err != nil {
@@ -214,6 +218,9 @@ func RollbackAuditLog(c *gin.Context) {
 						UPDATE map_nodes
 						SET name = ?,
 						    is_building = ?,
+						    node_type = ?,
+						    floor = ?,
+						    building_node_id = ?,
 						    building_code = ?,
 						    badge_label = ?,
 						    floor_range = ?,
@@ -228,7 +235,7 @@ func RollbackAuditLog(c *gin.Context) {
 						    geom = ST_SetSRID(ST_MakePoint(?, ?), 4326)
 						WHERE id = ?
 					`,
-						before.Name, before.IsBuilding,
+						before.Name, before.IsBuilding, before.NodeType, before.Floor, before.BuildingNodeID,
 						before.BuildingCode, before.BadgeLabel, before.FloorRange, before.ServiceStatus, before.CategoryID,
 						before.Keywords, before.IndoorGuide, before.ImageURL, beforeImgJSON, before.Lat, before.Lng, before.Lng, before.Lat,
 						logRow.EntityID,

@@ -127,6 +127,9 @@ interface NodeFormState {
   id: number | null;
   name: string;
   is_building: boolean;
+  node_type: string;
+  floor: string;
+  building_node_id: number;
   keywords: string;
   indoor_guide: string;
   image_url: string;
@@ -264,6 +267,9 @@ export default function AdminMapPage() {
       id: target.id,
       name: target.name || "",
       is_building: target.is_building,
+      node_type: target.node_type || (target.is_building ? "building" : "junction"),
+      floor: target.floor || "",
+      building_node_id: target.building_node_id || 0,
       keywords: target.keywords || "",
       indoor_guide: target.indoor_guide || "",
       image_url: target.image_url || "",
@@ -883,6 +889,9 @@ export default function AdminMapPage() {
         await api.put(`/api/admin/nodes/${last.before.id}`, {
           name: last.before.name || "",
           is_building: last.before.is_building,
+          node_type: last.before.node_type || (last.before.is_building ? "building" : "junction"),
+          floor: last.before.floor || "",
+          building_node_id: last.before.building_node_id || 0,
           keywords: last.before.keywords || "",
           indoor_guide: last.before.indoor_guide || "",
           image_url: last.before.image_url || "",
@@ -895,6 +904,9 @@ export default function AdminMapPage() {
           {
             name: last.before.name || "",
             is_building: last.before.is_building,
+            node_type: last.before.node_type || (last.before.is_building ? "building" : "junction"),
+            floor: last.before.floor || "",
+            building_node_id: last.before.building_node_id || 0,
             keywords: last.before.keywords || "",
             indoor_guide: last.before.indoor_guide || "",
             image_url: last.before.image_url || "",
@@ -1281,11 +1293,50 @@ export default function AdminMapPage() {
         custom_elements: res.data.custom_elements || [],
         hidden_element_ids: res.data.hidden_element_ids || [],
       });
+      setSelected3D((prev) => {
+        if (!prev) return prev;
+        const savedPart = res.data.custom_parts?.find(
+          (part) => part.id === prev.id
+        );
+        if (savedPart) {
+          return {
+            ...prev,
+            linked_node_id: savedPart.linked_node_id ?? null,
+          };
+        }
+        const savedOverride = res.data.overrides?.[prev.id];
+        return savedOverride
+          ? {
+              ...prev,
+              linked_node_id: savedOverride.linked_node_id ?? null,
+            }
+          : prev;
+      });
       setHasUnsaved3D(false);
-      showToast(
-        "success",
-        "บันทึกการปรับแต่งโมเดล 3D ในเวอร์ชันนี้เรียบร้อยแล้ว"
-      );
+      try {
+        const [nodesRes, edgesRes] = await Promise.all([
+          api.get<MapNode[]>("/api/admin/nodes", {
+            params: activeVersionId ? { version_id: activeVersionId } : undefined,
+          }),
+          api.get<MapEdge[]>("/api/admin/edges", {
+            params: activeVersionId ? { version_id: activeVersionId } : undefined,
+          }),
+        ]);
+        setNodes(Array.isArray(nodesRes.data) ? nodesRes.data : []);
+        setEdges(Array.isArray(edgesRes.data) ? edgesRes.data : []);
+        showToast(
+          "success",
+          "บันทึกโมเดล 3D และข้อมูลอาคารเรียบร้อยแล้ว"
+        );
+      } catch (refreshErr) {
+        showToast(
+          "error",
+          `บันทึกโมเดล 3D แล้ว แต่โหลดข้อมูลอาคารล่าสุดไม่สำเร็จ: ${extractApiError(
+            refreshErr,
+            "กรุณารีเฟรชหน้าเพื่อดูข้อมูลล่าสุด"
+          )}`
+        );
+      }
     } catch (err) {
       showToast("error", extractApiError(err, "ไม่สามารถบันทึกโมเดล 3D ได้"));
     } finally {
@@ -1297,6 +1348,21 @@ export default function AdminMapPage() {
     (overrides3D.custom_elements || []).find(
       (el) => el.id === selectedElementId
     ) ?? null;
+
+  const handleSelectCampusElement = useCallback((element: CustomMapElement) => {
+    setSelected3D(null);
+    setEditVertices3D(false);
+    setSelectedElementId(element.id);
+    setOverrides3D((curr) => {
+      if (curr.custom_elements?.some((existing) => existing.id === element.id)) {
+        return curr;
+      }
+      return {
+        ...curr,
+        custom_elements: [...(curr.custom_elements || []), element],
+      };
+    });
+  }, []);
 
   const handleAddCampusElement = useCallback(
     (kind: CustomMapElementKind, lat: number, lng: number) => {
@@ -1365,6 +1431,11 @@ export default function AdminMapPage() {
       custom_elements: (curr.custom_elements || []).filter(
         (el) => el.id !== selectedElement.id
       ),
+      hidden_element_ids: selectedElement.is_base
+        ? Array.from(
+            new Set([...(curr.hidden_element_ids || []), selectedElement.id])
+          )
+        : curr.hidden_element_ids,
     }));
     setSelectedElementId(null);
     setEditVertices3D(false);
@@ -1395,7 +1466,7 @@ export default function AdminMapPage() {
     }
     if (
       selectedElement &&
-      ["parking", "green", "water", "walkway"].includes(selectedElement.kind)
+      ["parking", "green", "water", "walkway", "tree"].includes(selectedElement.kind)
     ) {
       if (
         !selectedElement.polygon_ring ||
@@ -1491,6 +1562,9 @@ export default function AdminMapPage() {
       id: null,
       name: "",
       is_building: false,
+      node_type: "junction",
+      floor: "",
+      building_node_id: 0,
       keywords: "",
       indoor_guide: "",
       image_url: "",
@@ -1641,6 +1715,9 @@ export default function AdminMapPage() {
         id: node.id,
         name: node.name || "",
         is_building: node.is_building,
+        node_type: node.node_type || (node.is_building ? "building" : "junction"),
+        floor: node.floor || "",
+        building_node_id: node.building_node_id || 0,
         keywords: node.keywords || "",
         indoor_guide: node.indoor_guide || "",
         image_url: node.image_url || "",
@@ -1784,6 +1861,9 @@ export default function AdminMapPage() {
       const payload = {
         name: nodeModal.name.trim(),
         is_building: nodeModal.is_building,
+        node_type: nodeModal.node_type,
+        floor: nodeModal.floor.trim(),
+        building_node_id: nodeModal.building_node_id,
         keywords: nodeModal.keywords.trim(),
         indoor_guide: nodeModal.indoor_guide.trim(),
         image_url: nodeModal.image_url.trim(),
@@ -2924,7 +3004,7 @@ export default function AdminMapPage() {
             {/* Polygon Vertex Editor Toggle for Selected Building or Polygon Element */}
             {(selected3D ||
               (selectedElement &&
-                ["parking", "green", "water", "walkway"].includes(
+                ["parking", "green", "water", "walkway", "tree"].includes(
                   selectedElement.kind
                 ))) && (
               <div className="rounded-xl border border-sky-200 bg-sky-50/70 p-2.5 space-y-2">
@@ -3005,7 +3085,7 @@ export default function AdminMapPage() {
                   className="w-full min-h-[36px] px-3 rounded-lg bg-white border border-slate-200 text-xs font-semibold text-[#0F172A]"
                 />
 
-                {["parking", "green", "water", "walkway"].includes(
+                {["parking", "green", "water", "walkway", "tree"].includes(
                   selectedElement.kind
                 ) &&
                   !selectedElement.polygon_ring && (
@@ -3109,7 +3189,7 @@ export default function AdminMapPage() {
             {(overrides3D.custom_elements || []).length > 0 && (
               <div className="rounded-xl border border-slate-200 bg-white p-2.5 space-y-1.5">
                 <span className="text-[11px] font-bold text-slate-500">
-                  องค์ประกอบที่เพิ่มไว้ ({(overrides3D.custom_elements || []).length})
+                  องค์ประกอบที่เพิ่ม/ปรับแต่งไว้ ({(overrides3D.custom_elements || []).length})
                 </span>
                 <div className="max-h-32 overflow-y-auto space-y-1">
                   {(overrides3D.custom_elements || []).map((el) => {
@@ -4195,7 +4275,13 @@ export default function AdminMapPage() {
                   checked={nodeModal.is_building}
                   onChange={(e) =>
                     setNodeModal((prev) =>
-                      prev ? { ...prev, is_building: e.target.checked } : null
+                      prev
+                        ? {
+                            ...prev,
+                            is_building: e.target.checked,
+                            node_type: e.target.checked ? "building" : "junction",
+                          }
+                        : null
                     )
                   }
                   className="w-5 h-5 accent-[#0F766E]"
@@ -4209,6 +4295,70 @@ export default function AdminMapPage() {
                   </span>
                 </div>
               </label>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 rounded-xl border border-violet-200 bg-violet-50/60 p-3">
+                <label className="block text-xs font-semibold text-slate-700">
+                  ประเภทจุด
+                  <select
+                    value={nodeModal.node_type}
+                    onChange={(e) =>
+                      setNodeModal((prev) =>
+                        prev ? { ...prev, node_type: e.target.value } : null
+                      )
+                    }
+                    className="mt-1 w-full min-h-[40px] px-2.5 rounded-lg bg-white border border-slate-200 text-sm"
+                  >
+                    <option value="building">อาคาร / จุดหมาย</option>
+                    <option value="junction">ทางแยก</option>
+                    <option value="building_entrance">ทางเข้า-ออกอาคาร</option>
+                    <option value="indoor_walkway">ทางเดินในอาคาร</option>
+                    <option value="elevator">ลิฟต์</option>
+                    <option value="stairs">บันได</option>
+                  </select>
+                </label>
+                <label className="block text-xs font-semibold text-slate-700">
+                  ชั้น
+                  <input
+                    type="text"
+                    value={nodeModal.floor}
+                    onChange={(e) =>
+                      setNodeModal((prev) =>
+                        prev ? { ...prev, floor: e.target.value } : null
+                      )
+                    }
+                    placeholder="เช่น 1, 2, G, B1"
+                    className="mt-1 w-full min-h-[40px] px-2.5 rounded-lg bg-white border border-slate-200 text-sm"
+                  />
+                </label>
+                <label className="block text-xs font-semibold text-slate-700">
+                  สังกัดอาคาร
+                  <select
+                    value={nodeModal.building_node_id}
+                    onChange={(e) =>
+                      setNodeModal((prev) =>
+                        prev
+                          ? { ...prev, building_node_id: Number(e.target.value) }
+                          : null
+                      )
+                    }
+                    className="mt-1 w-full min-h-[40px] px-2.5 rounded-lg bg-white border border-slate-200 text-sm"
+                  >
+                    <option value={0}>ไม่ระบุ / ภายนอกอาคาร</option>
+                    {nodes
+                      .filter(
+                        (node) => node.is_building && node.id !== nodeModal.id
+                      )
+                      .map((node) => (
+                        <option key={node.id} value={node.id}>
+                          {node.name || `อาคาร #${node.id}`}
+                        </option>
+                      ))}
+                  </select>
+                </label>
+                <p className="sm:col-span-3 text-[11px] leading-relaxed text-violet-900/80">
+                  เลือกอาคารและชั้นให้กับจุดภายใน เพื่อให้ผู้ใช้เปิดดูเส้นทางย่อยและสลับชั้นได้
+                </p>
+              </div>
 
               {/* Name */}
               <div>

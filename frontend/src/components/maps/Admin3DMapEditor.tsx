@@ -21,6 +21,7 @@ import type { MapEdge, MapNode, SurveyTrack } from "@/lib/api";
 import {
   apply3DOverrides,
   bindMapNodesTo3DBuildings,
+  ringCentroid,
   type Building3DOverride,
   type Building3DProps,
   type CustomMapElement,
@@ -98,6 +99,14 @@ const EMPTY_FC: GeoJSON.FeatureCollection = {
   features: [],
 };
 
+const EDITABLE_MAP_ELEMENT_LAYERS: Record<string, CustomMapElement["kind"]> = {
+  "parking-fill": "parking",
+  "greens-fill": "green",
+  "water-fill": "water",
+  "walkways-fill": "walkway",
+  "trees-3d": "tree",
+};
+
 let cachedAdmin3DDataset: SakonHospital3DDataset | null = null;
 
 function localOffsetToLngLat(
@@ -155,6 +164,7 @@ export default function Admin3DMapEditor({
   activeVertexRing = null,
   onLiveVertexRingChange,
   selectedElement = null,
+  onSelectElement,
   onLiveTransformElement,
   isPlacingBlock3D = false,
   ghostBlockTemplate,
@@ -162,7 +172,6 @@ export default function Admin3DMapEditor({
   showSatelliteUnderlay = false,
   buildingOpacity = 0.92,
   onSelectBuilding3D,
-  onSelectElement,
   onSelectBaseElement,
   onDeselectAll,
   onBeginTransform3D,
@@ -191,8 +200,8 @@ export default function Admin3DMapEditor({
   const walkwayVertexMarkersRef = useRef<maplibregl.Marker[]>([]);
   const elementMarkerRef = useRef<maplibregl.Marker | null>(null);
   const onLiveVertexRingChangeRef = useRef(onLiveVertexRingChange);
-  const onLiveTransformElementRef = useRef(onLiveTransformElement);
   const onSelectElementRef = useRef(onSelectElement);
+  const onLiveTransformElementRef = useRef(onLiveTransformElement);
   const onSelectBaseElementRef = useRef(onSelectBaseElement);
   const onDeselectAllRef = useRef(onDeselectAll);
   const onDragNodeEndRef = useRef(onDragNodeEnd);
@@ -201,6 +210,7 @@ export default function Admin3DMapEditor({
   const onWalkwayDrawClickRef = useRef(onWalkwayDrawClick);
   const isDrawingWalkwayRef = useRef(isDrawingWalkway);
   const edgesListRef = useRef(edges);
+  const overrides3DRef = useRef(overrides3D);
   const [draggingNodeInfo, setDraggingNodeInfo] = useState<{
     id: number;
     name: string;
@@ -209,9 +219,9 @@ export default function Admin3DMapEditor({
   } | null>(null);
 
   useEffect(() => {
+    onSelectElementRef.current = onSelectElement;
     onLiveVertexRingChangeRef.current = onLiveVertexRingChange;
     onLiveTransformElementRef.current = onLiveTransformElement;
-    onSelectElementRef.current = onSelectElement;
     onSelectBaseElementRef.current = onSelectBaseElement;
     onDeselectAllRef.current = onDeselectAll;
     onDragNodeEndRef.current = onDragNodeEnd;
@@ -220,6 +230,7 @@ export default function Admin3DMapEditor({
     onWalkwayDrawClickRef.current = onWalkwayDrawClick;
     isDrawingWalkwayRef.current = isDrawingWalkway;
     edgesListRef.current = edges;
+    overrides3DRef.current = overrides3D;
   }, [
     onLiveVertexRingChange,
     onLiveTransformElement,
@@ -232,6 +243,7 @@ export default function Admin3DMapEditor({
     onWalkwayDrawClick,
     isDrawingWalkway,
     edges,
+    overrides3D,
   ]);
   const controlsPopoverRef = useRef<HTMLDivElement | null>(null);
   const legendPopoverRef = useRef<HTMLDivElement | null>(null);
@@ -398,7 +410,8 @@ export default function Admin3DMapEditor({
       buildingNodes,
       null,
       null,
-      translucentBuildings && mode !== "customize_3d",
+      (translucentBuildings || mode === "add_node" || mode === "draw_path") &&
+        mode !== "customize_3d",
       selectedBuilding3DId ?? null
     );
   }, [
@@ -482,6 +495,10 @@ export default function Admin3DMapEditor({
             type: "geojson",
             data: dataset.parking as unknown as GeoJSON.FeatureCollection,
           },
+          walkways: {
+            type: "geojson",
+            data: dataset.walkways as unknown as GeoJSON.FeatureCollection,
+          },
           roads: {
             type: "geojson",
             data: dataset.roads as unknown as GeoJSON.FeatureCollection,
@@ -489,11 +506,6 @@ export default function Admin3DMapEditor({
           coveredWalkwayLines: {
             type: "geojson",
             data: (dataset.covered_walkway_lines ||
-              EMPTY_FC) as unknown as GeoJSON.FeatureCollection,
-          },
-          walkways: {
-            type: "geojson",
-            data: (dataset.walkways ||
               EMPTY_FC) as unknown as GeoJSON.FeatureCollection,
           },
           trees: {
@@ -590,6 +602,12 @@ export default function Admin3DMapEditor({
               "line-dasharray": [2, 1.5],
               "line-opacity": 0.9,
             },
+          },
+          {
+            id: "walkways-fill",
+            type: "fill",
+            source: "walkways",
+            paint: { "fill-color": "#FDBA74", "fill-opacity": 0.35 },
           },
           {
             id: "roads-internal",
@@ -1056,6 +1074,23 @@ export default function Admin3DMapEditor({
       });
     }
 
+    for (const layerId of Object.keys(EDITABLE_MAP_ELEMENT_LAYERS)) {
+      map.on("mouseenter", layerId, () => {
+        if (modeRef.current === "customize_3d") {
+          map.getCanvas().style.cursor = isPlacingBlock3DRef.current
+            ? "crosshair"
+            : "pointer";
+        }
+      });
+      map.on("mouseleave", layerId, () => {
+        if (modeRef.current === "customize_3d") {
+          map.getCanvas().style.cursor = isPlacingBlock3DRef.current
+            ? "crosshair"
+            : "";
+        }
+      });
+    }
+
     // Ghost 3D Block Preview + Select Mode Hover Cursor Feedback
     let lastSelectHoverAt = 0;
     map.on("mousemove", (e) => {
@@ -1375,30 +1410,73 @@ export default function Admin3DMapEditor({
           onMapClickRef.current(e.lngLat.lat, e.lngLat.lng);
           return;
         }
-        const hits = map.queryRenderedFeatures(e.point, {
+        const buildingHits = map.queryRenderedFeatures(e.point, {
           layers: ["buildings-3d-solid", "buildings-3d-translucent"],
         });
-        if (hits.length > 0) return;
+        if (buildingHits.length > 0) return;
 
-        // Check if admin clicked directly on a custom campus element (parking, grass, water, walkway, tree, label)
-        const elemHits = map.queryRenderedFeatures(e.point, {
+        // Check if admin clicked directly on a custom or base campus element
+        const elementHits = map.queryRenderedFeatures(e.point, {
           layers: [
             "walkways-3d",
-            "trees-3d",
-            "parking-fill",
-            "greens-fill",
-            "water-fill",
+            ...Object.keys(EDITABLE_MAP_ELEMENT_LAYERS),
             "admin-entrances-labels",
           ],
         });
-        const matchedCustom = elemHits.find(
-          (f) =>
-            typeof f.properties?.id === "string" &&
-            f.properties.id.startsWith("el-")
-        );
-        if (matchedCustom && typeof matchedCustom.properties?.id === "string") {
-          onSelectElementRef.current?.(matchedCustom.properties.id);
-          return;
+        const elementHit = elementHits[0];
+        if (elementHit) {
+          const id = String(elementHit.properties?.id ?? "");
+          if (id.startsWith("el-")) {
+            onSelectElementRef.current?.(id);
+            return;
+          }
+          const savedElement = overrides3DRef.current?.custom_elements?.find(
+            (element) => element.id === id
+          );
+          if (savedElement) {
+            onSelectElementRef.current?.(savedElement.id);
+            return;
+          }
+          const kind =
+            EDITABLE_MAP_ELEMENT_LAYERS[elementHit.layer.id] ||
+            (elementHit.layer.id === "walkways-3d" ? "walkway" : undefined);
+          if (id && kind) {
+            let polygonRing: [number, number][] | undefined;
+            if (elementHit.geometry.type === "Polygon") {
+              const ring = elementHit.geometry.coordinates[0];
+              if (ring && ring.length >= 4) {
+                polygonRing = ring
+                  .slice(0, -1)
+                  .map(
+                    (position) =>
+                      [Number(position[0]), Number(position[1])] as [
+                        number,
+                        number,
+                      ]
+                  );
+              }
+            }
+            const center = polygonRing?.length
+              ? ringCentroid(polygonRing)
+              : { lat: e.lngLat.lat, lng: e.lngLat.lng };
+            const properties = elementHit.properties ?? {};
+            onSelectBaseElementRef.current?.({
+              id,
+              kind,
+              name: String(properties.name ?? kind),
+              center_lat: center.lat,
+              center_lng: center.lng,
+              ...(polygonRing ? { polygon_ring: polygonRing } : {}),
+              ...(kind === "tree"
+                ? {
+                    height: Number(properties.height ?? 6.5),
+                    base_height: Number(properties.base_height ?? 2),
+                    color: String(properties.color ?? "#4D9A3D"),
+                  }
+                : {}),
+            });
+            return;
+          }
         }
         onMapClickRef.current(e.lngLat.lat, e.lngLat.lng);
       }
@@ -1944,15 +2022,26 @@ export default function Admin3DMapEditor({
         const src = map.getSource(id) as maplibregl.GeoJSONSource | undefined;
         if (src && data) src.setData(data as GeoJSON.FeatureCollection);
       };
-      syncSource("parking", effectiveDataset.parking);
-      syncSource("greens", effectiveDataset.greens);
-      syncSource("water", effectiveDataset.water);
-      syncSource("walkways", effectiveDataset.walkways);
       syncSource("coveredWalkwayLines", effectiveDataset.covered_walkway_lines || EMPTY_FC);
-      syncSource("trees", effectiveDataset.trees || EMPTY_FC);
-      syncSource("entrances", effectiveDataset.entrances);
     }
   }, [boundBuildings, effectiveDataset, mapReady]);
+
+  // Keep static campus GeoJSON out of the frequently changing building update path.
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady || !effectiveDataset) return;
+
+    const syncSource = (id: string, data: unknown) => {
+      const src = map.getSource(id) as maplibregl.GeoJSONSource | undefined;
+      if (src && data) src.setData(data as GeoJSON.FeatureCollection);
+    };
+    syncSource("parking", effectiveDataset.parking);
+    syncSource("greens", effectiveDataset.greens);
+    syncSource("water", effectiveDataset.water);
+    syncSource("walkways", effectiveDataset.walkways);
+    syncSource("trees", effectiveDataset.trees || EMPTY_FC);
+    syncSource("entrances", effectiveDataset.entrances);
+  }, [effectiveDataset, mapReady]);
 
   // Interactive Polygon Vertex Editor (corner drag, midpoint "+" insert, right-click delete)
   useEffect(() => {
@@ -2455,19 +2544,34 @@ export default function Admin3DMapEditor({
 
     for (const node of nodes) {
       const isSelectedSource = selectedSourceNodeId === node.id;
-      const size = node.is_building ? 24 : 16;
+      const isIndoorNode = Boolean(node.building_node_id);
+      const size = node.is_building ? 24 : isIndoorNode ? 19 : 16;
+      const typeColor: Record<string, string> = {
+        building_entrance: "#D97706",
+        indoor_walkway: "#7C3AED",
+        elevator: "#9333EA",
+        stairs: "#EA580C",
+      };
       const bg = isSelectedSource
         ? "#F59E0B"
         : mode === "delete"
           ? "#DC2626"
           : node.is_building
             ? "#0F766E"
-            : "#1D4ED8";
+            : typeColor[node.node_type || ""] || (isIndoorNode ? "#7C3AED" : "#1D4ED8");
 
       const el = document.createElement("button");
       el.type = "button";
-      el.title = `#${node.id} ${
-        node.name || (node.is_building ? "อาคาร" : "จุดแยกทางเดิน")
+      const nodeTypeLabel: Record<string, string> = {
+        building_entrance: "ทางเข้า-ออกอาคาร",
+        indoor_walkway: "ทางเดินในอาคาร",
+        elevator: "ลิฟต์",
+        stairs: "บันได",
+      };
+      el.title = `#${node.id} ${node.name || (node.is_building ? "อาคาร" : "จุดแยกทางเดิน")}${
+        node.floor ? ` · ชั้น ${node.floor}` : ""
+      }${node.building_node_id ? ` · อาคาร #${node.building_node_id}` : ""}${
+        nodeTypeLabel[node.node_type || ""] ? ` · ${nodeTypeLabel[node.node_type || ""]}` : ""
       }${canDragNodes ? " (ลากเพื่อย้ายตำแหน่ง / คลิกเพื่อแก้ไข)" : ""}`;
       el.style.width = `${size}px`;
       el.style.height = `${size}px`;

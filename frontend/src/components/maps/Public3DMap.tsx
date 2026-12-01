@@ -38,6 +38,7 @@ import {
 import {
   apply3DOverrides,
   bindMapNodesTo3DBuildings,
+  pointInRing,
   type Building3DProps,
   type Map3DOverridesPayload,
   type MapViewMode,
@@ -169,6 +170,14 @@ const CATEGORY_LABEL_EN: Record<string, string> = {
   support: "Service & Support Building",
 };
 
+const INDOOR_NODE_TYPE_LABEL: Record<string, string> = {
+  building_entrance: "ทางเข้าอาคาร",
+  indoor_walkway: "ทางเดิน",
+  elevator: "ลิฟต์",
+  stairs: "บันได",
+  building: "จุดหมาย",
+};
+
 const BUILDING_INTERACTIVE_LAYERS = [
   "buildings-3d",
   "buildings-3d-translucent",
@@ -176,6 +185,29 @@ const BUILDING_INTERACTIVE_LAYERS = [
 ];
 
 let cachedDataset: SakonHospital3DDataset | null = null;
+let cachedDatasetPromise: Promise<SakonHospital3DDataset> | null = null;
+
+function loadSakonHospital3DDataset(): Promise<SakonHospital3DDataset> {
+  if (cachedDataset) return Promise.resolve(cachedDataset);
+  if (!cachedDatasetPromise) {
+    cachedDatasetPromise = fetch("/data/sakon-hospital-3d.json")
+      .then((res) => {
+        if (!res.ok) {
+          throw new Error(`Map data request failed: ${res.status}`);
+        }
+        return res.json() as Promise<SakonHospital3DDataset>;
+      })
+      .then((data) => {
+        cachedDataset = data;
+        return data;
+      })
+      .catch((error: unknown) => {
+        cachedDatasetPromise = null;
+        throw error;
+      });
+  }
+  return cachedDatasetPromise;
+}
 
 function Public3DMap({
   mapViewMode,
@@ -228,10 +260,15 @@ function Public3DMap({
   const rawGhostMarkerRef = useRef<maplibregl.Marker | null>(null);
   const targetMarkerRef = useRef<maplibregl.Marker | null>(null);
   const focusedMarkerRef = useRef<maplibregl.Marker | null>(null);
+  const userInsideFeatureIdsRef = useRef<Set<string | number>>(new Set());
+  const userInsideBaseBuildingsRef = useRef<
+    ReturnType<typeof bindMapNodesTo3DBuildings> | null
+  >(null);
 
   const [dataset, setDataset] = useState<SakonHospital3DDataset | null>(
     cachedDataset
   );
+  const [datasetError, setDatasetError] = useState(false);
   const [overrides3D, setOverrides3D] = useState<Map3DOverridesPayload | null>(
     null
   );
@@ -241,8 +278,46 @@ function Public3DMap({
   const [forceTranslucent, setForceTranslucent] = useState(false);
   const [controlsOpen, setControlsOpen] = useState(false);
   const [legendOpen, setLegendOpen] = useState(false);
+  const [indoorBuildingId, setIndoorBuildingId] = useState<number | null>(null);
+  const [indoorFloor, setIndoorFloor] = useState<string | null>(null);
   const [selectedCampusInfo, setSelectedCampusInfo] =
     useState<Building3DProps | null>(null);
+
+  const indoorBuildingRoutes = useMemo(() => {
+    const groups = new Map<number, NonNullable<RouteResponse["route_nodes"]>>();
+    for (const node of routeData?.route_nodes ?? []) {
+      if (!node.building_node_id) continue;
+      const group = groups.get(node.building_node_id) ?? [];
+      group.push(node);
+      groups.set(node.building_node_id, group);
+    }
+    return Array.from(groups.entries()).map(([buildingId, nodes]) => ({
+      buildingId,
+      nodes,
+      building: buildings.find((building) => building.id === buildingId),
+      floors: Array.from(new Set(nodes.map((node) => node.floor.trim()))),
+    }));
+  }, [routeData?.route_nodes, buildings]);
+
+  const selectedIndoorBuildingId = indoorBuildingRoutes.some(
+    (route) => route.buildingId === indoorBuildingId
+  )
+    ? indoorBuildingId
+    : null;
+  const activeIndoorRoute = indoorBuildingRoutes.find(
+    (route) => route.buildingId === selectedIndoorBuildingId
+  );
+  const activeIndoorFloor =
+    activeIndoorRoute?.floors.find((floor) => floor === indoorFloor) ??
+    activeIndoorRoute?.floors[0] ??
+    null;
+  const activeIndoorPath = useMemo(
+    () =>
+      activeIndoorRoute?.nodes
+        .filter((node) => node.floor.trim() === activeIndoorFloor)
+        .map((node) => [node.lat, node.lng] as [number, number]) ?? [],
+    [activeIndoorRoute, activeIndoorFloor]
+  );
 
   const controlsPopoverRef = useRef<HTMLDivElement | null>(null);
   const legendPopoverRef = useRef<HTMLDivElement | null>(null);
@@ -284,7 +359,6 @@ function Public3DMap({
   const lastRotateStateAtRef = useRef<number>(0);
   const compassIconRef = useRef<SVGSVGElement | null>(null);
   const nodeByFeatureIdRef = useRef<Map<string, MapNode>>(new Map());
-  const lastHeadingCameraAtRef = useRef<number>(0);
 
   useEffect(() => {
     isNavigatingRef.current = isNavigating;
@@ -382,19 +456,19 @@ function Public3DMap({
   useEffect(() => {
     let cancelled = false;
 
-    if (cachedDataset) {
-      setDataset(cachedDataset);
-    } else {
-      fetch("/data/sakon-hospital-3d.json")
-        .then((res) => res.json())
-        .then((data: SakonHospital3DDataset) => {
-          cachedDataset = data;
-          if (!cancelled) setDataset(data);
-        })
-        .catch(() => {
-          // Keep clean fallback state
-        });
-    }
+    loadSakonHospital3DDataset()
+      .then((data) => {
+        if (!cancelled) {
+          setDatasetError(false);
+          setDataset(data);
+        }
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) {
+          console.error("Failed to load the hospital 3D map data.", error);
+          setDatasetError(true);
+        }
+      });
 
     const overridesUrl = previewVersionId
       ? `/api/map-3d-overrides?preview_version_id=${previewVersionId}`
@@ -879,6 +953,18 @@ function Public3DMap({
               "line-opacity": 1,
             },
           },
+          {
+            id: "route-indoor-point",
+            type: "circle",
+            source: "route",
+            filter: ["==", ["geometry-type"], "Point"],
+            paint: {
+              "circle-radius": 8,
+              "circle-color": "#0EA5E9",
+              "circle-stroke-width": 3,
+              "circle-stroke-color": "#FFFFFF",
+            },
+          },
           // Mock GPS Snap-to-Path Tether Line
           {
             id: "mock-tether",
@@ -1207,6 +1293,8 @@ function Public3DMap({
       rawGhostMarkerRef.current?.remove();
       targetMarkerRef.current?.remove();
       focusedMarkerRef.current?.remove();
+      userInsideFeatureIdsRef.current.clear();
+      userInsideBaseBuildingsRef.current = null;
       map.remove();
       mapRef.current = null;
       setMapReady(false);
@@ -1364,6 +1452,88 @@ function Public3DMap({
     } as unknown as GeoJSON.FeatureCollection);
   }, [boundBuildings, buildingById, lang, mapReady, translationVersion]);
 
+  // Rebuild building data only when the user enters/leaves a building.
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady || !boundBuildings || !effectiveDataset) return;
+
+    const insideIds = new Set<string>();
+    const insideLinkedNodeIds = new Set<number>();
+    for (const feature of boundBuildings.features) {
+      const ring = feature.geometry.coordinates[0];
+      if (
+        ring &&
+        pointInRing(displayOriginCoords[1], displayOriginCoords[0], ring)
+      ) {
+        insideIds.add(feature.properties.id);
+        if (feature.properties.parent_id) {
+          insideIds.add(feature.properties.parent_id);
+        }
+        if (feature.properties.linked_node_id != null) {
+          insideLinkedNodeIds.add(feature.properties.linked_node_id);
+        }
+      }
+    }
+
+    const nextFeatureIds = new Set<string | number>();
+    for (const feature of boundBuildings.features) {
+      const { id, parent_id, linked_node_id } = feature.properties;
+      const isInside =
+        insideIds.has(id) ||
+        Boolean(parent_id && insideIds.has(parent_id)) ||
+        (linked_node_id != null && insideLinkedNodeIds.has(linked_node_id));
+      if (isInside && feature.id !== undefined) {
+        nextFeatureIds.add(feature.id);
+      }
+    }
+
+    const previousFeatureIds = userInsideFeatureIdsRef.current;
+    const sameInsideBuildings =
+      previousFeatureIds.size === nextFeatureIds.size &&
+      Array.from(previousFeatureIds).every((id) => nextFeatureIds.has(id));
+    const baseBuildingsChanged =
+      userInsideBaseBuildingsRef.current !== boundBuildings;
+
+    if (
+      !sameInsideBuildings ||
+      (baseBuildingsChanged && nextFeatureIds.size > 0)
+    ) {
+      const source = map.getSource("buildings") as
+        | maplibregl.GeoJSONSource
+        | undefined;
+      if (source) {
+        const data =
+          nextFeatureIds.size > 0
+            ? bindMapNodesTo3DBuildings(
+                effectiveDataset,
+                buildings,
+                targetBuilding?.id ?? null,
+                routeData?.path ?? null,
+                forceTranslucent,
+                null,
+                displayOriginCoords
+              )
+            : boundBuildings;
+        source.setData({
+          type: "FeatureCollection",
+          features: data.features,
+        } as unknown as GeoJSON.FeatureCollection);
+      }
+    }
+
+    userInsideFeatureIdsRef.current = nextFeatureIds;
+    userInsideBaseBuildingsRef.current = boundBuildings;
+  }, [
+    boundBuildings,
+    buildings,
+    displayOriginCoords,
+    effectiveDataset,
+    forceTranslucent,
+    mapReady,
+    routeData?.path,
+    targetBuilding?.id,
+  ]);
+
   // Sync static campus environment layers ONLY when dataset overrides or language changes (never on route/GPS moves)
   useEffect(() => {
     const map = mapRef.current;
@@ -1402,7 +1572,6 @@ function Public3DMap({
     traveledM: number;
     hasArrived: boolean;
   }>({ routeRef: null, isNav: false, traveledM: -999, hasArrived: false });
-
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
@@ -1417,7 +1586,35 @@ function Public3DMap({
 
     const path = routeData?.path ?? null;
     if (path && path.length >= 2) {
-      if (isNavigating && navProgress) {
+      if (selectedIndoorBuildingId !== null) {
+        const coords = activeIndoorPath.map(([lat, lng]) => [lng, lat]);
+        routeSrc.setData(
+          coords.length >= 2
+            ? {
+                type: "FeatureCollection",
+                features: [
+                  {
+                    type: "Feature",
+                    properties: { floor: activeIndoorFloor ?? "" },
+                    geometry: { type: "LineString", coordinates: coords },
+                  },
+                ],
+              }
+            : coords.length === 1
+              ? {
+                  type: "FeatureCollection",
+                  features: [
+                    {
+                      type: "Feature",
+                      properties: { floor: activeIndoorFloor ?? "" },
+                      geometry: { type: "Point", coordinates: coords[0] },
+                    },
+                  ],
+                }
+              : EMPTY_FC
+        );
+        passedSrc?.setData(EMPTY_FC);
+      } else if (isNavigating && navProgress) {
         const prev = lastRouteSyncRef.current;
         const sameRoute = prev.routeRef === routeData && prev.isNav === true;
         if (
@@ -1433,7 +1630,6 @@ function Public3DMap({
           traveledM: navProgress.traveledDistanceM,
           hasArrived: navProgress.hasArrived,
         };
-
         const remCoords = navProgress.remainingPath.map(([lat, lng]) => [
           lng,
           lat,
@@ -1503,13 +1699,21 @@ function Public3DMap({
       routeSrc.setData(EMPTY_FC);
       passedSrc?.setData(EMPTY_FC);
     }
-  }, [routeData, isNavigating, navProgress, mapReady]);
+  }, [
+    routeData,
+    isNavigating,
+    navProgress,
+    mapReady,
+    selectedIndoorBuildingId,
+    activeIndoorPath,
+    activeIndoorFloor,
+  ]);
 
   // 2. Single-Shot Smooth Camera Fit when a new Route arrives (never re-runs on GPS jitter or tilt changes)
   const prevFittedRouteKeyRef = useRef<string | null>(null);
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !mapReady || isNavigating || mockGpsEnabled) return;
+    if (!map || !mapReady || isNavigating || mockGpsEnabled || selectedIndoorBuildingId !== null) return;
 
     const path = routeData?.path ?? null;
     if (!path || path.length < 2) {
@@ -1518,10 +1722,22 @@ function Public3DMap({
     }
 
     const routeKey = `${routeData?.target_building?.id ?? "none"}-${routeData?.start_node?.id ?? "gps"
-      }-${Math.round(routeData?.total_distance_m ?? 0)}`;
+      }-${Math.round(routeData?.total_distance_m ?? 0)}-${selectedIndoorBuildingId ?? "campus"}`;
     if (prevFittedRouteKeyRef.current === routeKey) return;
     prevFittedRouteKeyRef.current = routeKey;
 
+    if (activeIndoorPath.length === 1) {
+      const [lat, lng] = activeIndoorPath[0];
+      map.stop();
+      map.easeTo({
+        center: [lng, lat],
+        zoom: 18.5,
+        pitch: Math.min(map.getPitch(), 35),
+        duration: 550,
+        essential: true,
+      });
+      return;
+    }
     const bounds = new maplibregl.LngLatBounds();
     for (const [lat, lng] of path) {
       bounds.extend([lng, lat]);
@@ -1545,7 +1761,28 @@ function Public3DMap({
       easing: CUBIC_EASE_OUT,
       essential: true,
     });
-  }, [routeData, mapReady, isNavigating, mockGpsEnabled, hasLeftPanelOpen]);
+  }, [routeData, mapReady, isNavigating, mockGpsEnabled, hasLeftPanelOpen, selectedIndoorBuildingId]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady || selectedIndoorBuildingId === null || activeIndoorPath.length === 0) {
+      return;
+    }
+    const bounds = new maplibregl.LngLatBounds();
+    for (const [lat, lng] of activeIndoorPath) {
+      bounds.extend([lng, lat]);
+    }
+    map.stop();
+    map.fitBounds(bounds, {
+      padding: { top: 170, bottom: 100, left: 80, right: 80 },
+      maxZoom: 19,
+      pitch: Math.min(map.getPitch(), 35),
+      bearing: map.getBearing(),
+      duration: 550,
+      easing: CUBIC_EASE_OUT,
+      essential: true,
+    });
+  }, [selectedIndoorBuildingId, activeIndoorFloor, activeIndoorPath, mapReady]);
 
   // Sync Target Destination Pulsing Pin (reuse existing Marker instance to prevent flicker)
   useEffect(() => {
@@ -1834,10 +2071,8 @@ function Public3DMap({
       });
       return;
     }
-    map.easeTo({
+    map.jumpTo({
       center: [displayOriginCoords[1], displayOriginCoords[0]],
-      duration: 450,
-      essential: true,
     });
   }, [
     displayOriginCoords,
@@ -1851,13 +2086,8 @@ function Public3DMap({
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady || !followUser || !headingUpMode || isNavigating) return;
-    const now = Date.now();
-    if (now - lastHeadingCameraAtRef.current < 180) return;
-    lastHeadingCameraAtRef.current = now;
-    map.easeTo({
+    map.jumpTo({
       bearing: userHeadingDeg,
-      duration: 240,
-      essential: true,
     });
   }, [userHeadingDeg, followUser, headingUpMode, isNavigating, mapReady]);
 
@@ -2025,13 +2255,108 @@ function Public3DMap({
 
       {!mapReady && (
         <div className="absolute inset-0 z-10 bg-[#E6EDF4] flex flex-col items-center justify-center gap-2 text-slate-600">
-          <Loader2 className="w-7 h-7 animate-spin text-[#0F766E]" />
-          <span className="text-sm font-semibold">
-            {t(
-              "กำลังสร้างแผนที่ 3D โรงพยาบาลสกลนคร...",
-              "Loading Sakon Nakhon Hospital 3D Map..."
-            )}
-          </span>
+          {datasetError ? (
+            <>
+              <span className="text-sm font-semibold">
+                {t(
+                  "โหลดข้อมูลแผนที่ 3D ไม่สำเร็จ กรุณาตรวจสอบการเชื่อมต่อแล้วลองใหม่",
+                  "Failed to load 3D map data. Please check your connection and try again."
+                )}
+              </span>
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="rounded-lg bg-white px-3 py-1.5 text-sm font-semibold text-[#0F766E] shadow-sm"
+              >
+                {t("ลองใหม่", "Retry")}
+              </button>
+            </>
+          ) : (
+            <>
+              <Loader2 className="w-7 h-7 animate-spin text-[#0F766E]" />
+              <span className="text-sm font-semibold">
+                {t(
+                  "กำลังสร้างแผนที่ 3D โรงพยาบาลสกลนคร...",
+                  "Loading Sakon Nakhon Hospital 3D Map..."
+                )}
+              </span>
+            </>
+          )}
+        </div>
+      )}
+
+      {indoorBuildingRoutes.length > 0 && (
+        <div className="absolute top-3 left-3 z-[420] max-w-[min(360px,calc(100%-5.5rem))]">
+          {activeIndoorRoute ? (
+            <div className="rounded-2xl bg-white/95 backdrop-blur border border-violet-200 shadow-lg p-2.5 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="text-[10px] uppercase tracking-wide font-bold text-violet-700">
+                    เส้นทางย่อยภายในอาคาร
+                  </p>
+                  <p className="text-xs font-bold text-slate-800 truncate">
+                    {activeIndoorRoute.building?.name || `อาคาร #${activeIndoorRoute.buildingId}`}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIndoorBuildingId(null);
+                    setIndoorFloor(null);
+                  }}
+                  className="w-7 h-7 rounded-lg hover:bg-slate-100 text-slate-500 flex items-center justify-center"
+                  aria-label="ออกจากมุมมองภายในอาคาร"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {activeIndoorRoute.floors.map((floor) => (
+                  <button
+                    key={floor || "unknown"}
+                    type="button"
+                    onClick={() => setIndoorFloor(floor)}
+                    className={`min-h-[32px] px-2.5 rounded-lg text-[11px] font-bold border transition-colors ${
+                      floor === activeIndoorFloor
+                        ? "bg-violet-700 border-violet-700 text-white"
+                        : "bg-white border-slate-200 text-slate-700 hover:bg-violet-50"
+                    }`}
+                  >
+                    {floor || "ชั้นไม่ระบุ"}
+                  </button>
+                ))}
+              </div>
+              <p className="text-[10px] leading-relaxed text-slate-600">
+                {activeIndoorRoute.nodes
+                  .filter((node) => node.floor.trim() === activeIndoorFloor)
+                  .map((node) =>
+                    node.name ||
+                    INDOOR_NODE_TYPE_LABEL[node.node_type] ||
+                    "จุดนำทาง"
+                  )
+                  .join(" → ")}
+              </p>
+            </div>
+          ) : (
+            <div className="rounded-2xl bg-white/95 backdrop-blur border border-slate-200 shadow-lg p-2 space-y-1.5">
+              {indoorBuildingRoutes.map((route) => (
+                <button
+                  key={route.buildingId}
+                  type="button"
+                  onClick={() => {
+                    setIndoorFloor(route.floors[0] ?? "");
+                    setIndoorBuildingId(route.buildingId);
+                  }}
+                  className="w-full min-h-[38px] px-2.5 rounded-xl bg-violet-50 hover:bg-violet-100 text-violet-900 text-xs font-bold flex items-center gap-2 text-left"
+                >
+                  <Building2 className="w-4 h-4 shrink-0" />
+                  <span className="truncate">
+                    เข้าอาคาร {route.building?.name || `#${route.buildingId}`}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       )}
 

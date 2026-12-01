@@ -1,9 +1,14 @@
 # Environment variables
 .env
 .env.*
+.env.local
 !.env.example
 !backend/.env.example
 !frontend/.env.example
+
+# Dependencies and build output
+node_modules/
+.next/
 
 # Go binaries / build artifacts
 *.exe

@@ -18,10 +18,16 @@ export interface UnsavedGuardConfig {
   cancelLabel?: string;
 }
 
+export interface UnsavedChangeDetail {
+  title: string;
+  description: string;
+}
+
 interface UnsavedChangesContextValue {
   hasUnsavedChanges: boolean;
   setGuard: (key: string, config: UnsavedGuardConfig) => void;
   clearGuard: (key: string) => void;
+  getUnsavedChangeDetails: () => UnsavedChangeDetail[];
   confirmLeaveIfDirty: () => Promise<boolean>;
 }
 
@@ -70,6 +76,17 @@ export function UnsavedChangesProvider({
     [recompute]
   );
 
+  const getUnsavedChangeDetails = useCallback((): UnsavedChangeDetail[] => {
+    return Array.from(guardsRef.current.values())
+      .filter((config) => config.isDirty)
+      .map((config) => ({
+        title: config.title || "มีข้อมูลที่ยังไม่ได้บันทึก",
+        description:
+          config.description ||
+          "มีการแก้ไขข้อมูลค้างอยู่ ซึ่งจะสูญหายหากออกจากระบบ",
+      }));
+  }, []);
+
   // Native browser tab close / reload protection
   useEffect(() => {
     if (!hasUnsavedChanges) return;
@@ -108,6 +125,7 @@ export function UnsavedChangesProvider({
         hasUnsavedChanges,
         setGuard,
         clearGuard,
+        getUnsavedChangeDetails,
         confirmLeaveIfDirty,
       }}
     >

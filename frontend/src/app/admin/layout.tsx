@@ -80,7 +80,7 @@ export default function AdminLayout({
   const pathname = usePathname();
   const router = useRouter();
   const confirm = useConfirm();
-  const { hasUnsavedChanges, confirmLeaveIfDirty } = useUnsavedChanges();
+  const { getUnsavedChangeDetails, confirmLeaveIfDirty } = useUnsavedChanges();
   const isLoginPage = pathname === "/admin/login";
 
   const [authChecked, setAuthChecked] = useState(isLoginPage);
@@ -101,17 +101,31 @@ export default function AdminLayout({
   }, [router]);
 
   const handleLogoutClick = useCallback(async () => {
+    const unsavedDetails = getUnsavedChangeDetails();
+    const description =
+      unsavedDetails.length > 0
+        ? [
+            "มีรายการที่ยังไม่ได้บันทึก หากออกจากระบบข้อมูลเหล่านี้จะสูญหาย:",
+            ...unsavedDetails.flatMap(({ title, description: detail }) => [
+              `• ${title}`,
+              `  ${detail}`,
+            ]),
+            "",
+            "ต้องการออกจากระบบผู้ดูแลใช่หรือไม่?",
+          ].join("\n")
+        : "ต้องการออกจากระบบผู้ดูแลโรงพยาบาลสกลนครใช่หรือไม่?";
+
     await confirm({
       variant: "warning",
       title: "ยืนยันการออกจากระบบ",
-      description: hasUnsavedChanges
-        ? "ขณะนี้มีข้อมูลที่ยังไม่ได้บันทึก หากออกจากระบบข้อมูลที่ทำค้างไว้จะสูญหาย ต้องการออกจากระบบผู้ดูแลใช่หรือไม่?"
-        : "ต้องการออกจากระบบผู้ดูแลโรงพยาบาลสกลนครใช่หรือไม่?",
-      confirmLabel: "ออกจากระบบ",
-      cancelLabel: "ยกเลิก",
+      description,
+      confirmLabel:
+        unsavedDetails.length > 0 ? "ออกโดยไม่บันทึก" : "ออกจากระบบ",
+      cancelLabel:
+        unsavedDetails.length > 0 ? "กลับไปบันทึก" : "ยกเลิก",
       onConfirm: performLogout,
     });
-  }, [confirm, hasUnsavedChanges, performLogout]);
+  }, [confirm, getUnsavedChangeDetails, performLogout]);
 
   const handleGuardedNavigate = useCallback(
     async (e: React.MouseEvent, href: string) => {
