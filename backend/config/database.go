@@ -508,6 +508,9 @@ func MigrateAndSeedAdminTables() error {
 	// 1. Non-destructive column additions on map_nodes, map_edges, and survey_tracks
 	alterStatements := []string{
 		`ALTER TABLE map_nodes ADD COLUMN IF NOT EXISTS version_id INTEGER`,
+		`ALTER TABLE map_nodes ADD COLUMN IF NOT EXISTS node_type VARCHAR(40) NOT NULL DEFAULT 'junction'`,
+		`ALTER TABLE map_nodes ADD COLUMN IF NOT EXISTS floor VARCHAR(40) NOT NULL DEFAULT ''`,
+		`ALTER TABLE map_nodes ADD COLUMN IF NOT EXISTS building_node_id INTEGER REFERENCES map_nodes(id) ON DELETE SET NULL`,
 		`ALTER TABLE map_nodes ADD COLUMN IF NOT EXISTS building_code VARCHAR(50) NOT NULL DEFAULT ''`,
 		`ALTER TABLE map_nodes ADD COLUMN IF NOT EXISTS badge_label VARCHAR(50) NOT NULL DEFAULT ''`,
 		`ALTER TABLE map_nodes ADD COLUMN IF NOT EXISTS floor_range VARCHAR(50) NOT NULL DEFAULT ''`,
@@ -524,6 +527,7 @@ func MigrateAndSeedAdminTables() error {
 		`ALTER TABLE survey_tracks ADD COLUMN IF NOT EXISTS color_hex VARCHAR(20) DEFAULT ''`,
 		`CREATE INDEX IF NOT EXISTS idx_map_nodes_version_id ON map_nodes (version_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_map_nodes_category_id ON map_nodes (category_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_map_nodes_building_node_id ON map_nodes (building_node_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_map_edges_version_id ON map_edges (version_id)`,
 	}
 	for _, stmt := range alterStatements {
@@ -746,10 +750,10 @@ func MigrateAndSeedAdminTables() error {
 }
 
 // applyLatestHospitalRelocations idempotently:
-// 1. Ensures "อาคารรังสีรักษา" name is clean and "อาคารศูนย์แพทยศาสตรศึกษาชั้นคลินิก โรงพยาบาลสกลนคร" exists.
-// 2. Relocates departments & keywords from "อาคารผู้ป่วย ตา หู คอ จมูก / ผู้ป่วยหนักศัลยกรรม" and
-//    "อาคารผู้ป่วยกุมารเวชกรรม 1, 2" to "ตึก 10 ชั้น (ตึกร่มเย็น)", marking old buildings as relocated.
-// 3. Ensures an active announcement informs visitors of the relocation.
+//  1. Ensures "อาคารรังสีรักษา" name is clean and "อาคารศูนย์แพทยศาสตรศึกษาชั้นคลินิก โรงพยาบาลสกลนคร" exists.
+//  2. Relocates departments & keywords from "อาคารผู้ป่วย ตา หู คอ จมูก / ผู้ป่วยหนักศัลยกรรม" and
+//     "อาคารผู้ป่วยกุมารเวชกรรม 1, 2" to "ตึก 10 ชั้น (ตึกร่มเย็น)", marking old buildings as relocated.
+//  3. Ensures an active announcement informs visitors of the relocation.
 func applyLatestHospitalRelocations() error {
 	// 1. Clean "อาคารรังสีรักษา" name (keep MRI in keywords)
 	_ = DB.Exec(`
@@ -781,8 +785,8 @@ func applyLatestHospitalRelocations() error {
 			Count(&medEdCount)
 		if medEdCount == 0 {
 			_ = DB.Exec(`
-				INSERT INTO map_nodes (version_id, name, is_building, building_code, badge_label, floor_range, service_status, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, geom)
-				VALUES (?, ?, true, 'BLD-MED', 'ศูนย์แพทย์ฯ', '1 - 4', 'open', ?, ?, ?, '', '[]'::jsonb, ?, ?, ST_SetSRID(ST_MakePoint(?, ?), 4326))
+				INSERT INTO map_nodes (version_id, name, is_building, node_type, building_code, badge_label, floor_range, service_status, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, geom)
+				VALUES (?, ?, true, 'building', 'BLD-MED', 'ศูนย์แพทย์ฯ', '1 - 4', 'open', ?, ?, ?, '', '[]'::jsonb, ?, ?, ST_SetSRID(ST_MakePoint(?, ?), 4326))
 			`,
 				ver.ID,
 				"อาคารศูนย์แพทยศาสตรศึกษาชั้นคลินิก โรงพยาบาลสกลนคร",

@@ -171,13 +171,15 @@ func CloneMapVersion(c *gin.Context) {
 			}
 			var newNodeID uint
 			if err := tx.Raw(`
-				INSERT INTO map_nodes (version_id, name, is_building, building_code, badge_label, floor_range, service_status, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, geom)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ST_SetSRID(ST_MakePoint(?, ?), 4326))
+				INSERT INTO map_nodes (version_id, name, is_building, node_type, floor, building_node_id, building_code, badge_label, floor_range, service_status, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, geom)
+				VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ST_SetSRID(ST_MakePoint(?, ?), 4326))
 				RETURNING id
 			`,
 				createdVersion.ID,
 				n.Name,
 				n.IsBuilding,
+				n.NodeType,
+				n.Floor,
 				n.BuildingCode,
 				n.BadgeLabel,
 				n.FloorRange,
@@ -195,6 +197,22 @@ func CloneMapVersion(c *gin.Context) {
 				return err
 			}
 			oldToNewNodeID[n.ID] = newNodeID
+		}
+
+		for _, node := range srcNodes {
+			if node.BuildingNodeID == nil {
+				continue
+			}
+			newNodeID, nodeExists := oldToNewNodeID[node.ID]
+			newBuildingID, buildingExists := oldToNewNodeID[*node.BuildingNodeID]
+			if !nodeExists || !buildingExists {
+				continue
+			}
+			if err := tx.Model(&models.MapNode{}).
+				Where("id = ?", newNodeID).
+				Update("building_node_id", newBuildingID).Error; err != nil {
+				return err
+			}
 		}
 
 		// 2. Clone departments linked to source nodes so cloned buildings retain full department data

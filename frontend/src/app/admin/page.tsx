@@ -10,6 +10,7 @@ import {
   Building2,
   Camera,
   CheckCircle2,
+  Eye,
   Headphones,
   Image as ImageIcon,
   Layers,
@@ -75,6 +76,230 @@ const SERVICE_TYPE_LABELS: Record<string, string> = {
   general: "บริการทั่วไป",
 };
 
+const OPERATING_DAYS = [
+  { value: "mon", label: "จ.", name: "วันจันทร์" },
+  { value: "tue", label: "อ.", name: "วันอังคาร" },
+  { value: "wed", label: "พ.", name: "วันพุธ" },
+  { value: "thu", label: "พฤ.", name: "วันพฤหัสบดี" },
+  { value: "fri", label: "ศ.", name: "วันศุกร์" },
+  { value: "sat", label: "ส.", name: "วันเสาร์" },
+  { value: "sun", label: "อา.", name: "วันอาทิตย์" },
+] as const;
+
+type OperatingDay = (typeof OPERATING_DAYS)[number]["value"];
+
+interface OperatingSchedule {
+  days: OperatingDay[];
+  open_time: string;
+  close_time: string;
+  all_day: boolean;
+  legacy_text: string;
+}
+
+function parseOperatingSchedule(rawValue: string): OperatingSchedule {
+  const raw = (rawValue || "").trim();
+  const days = new Set<OperatingDay>();
+  const allDay = /ตลอด\s*24\s*ชั่วโมง|24\s*ชั่วโมง|24\/7/i.test(raw);
+
+  if (/ทุกวัน/.test(raw)) {
+    OPERATING_DAYS.forEach((day) => days.add(day.value));
+  } else {
+    if (/จ\.?\s*[-–]\s*ศ\.?|วันจันทร์\s*[-–]\s*(?:วัน)?ศุกร์/.test(raw)) {
+      ["mon", "tue", "wed", "thu", "fri"].forEach((day) =>
+        days.add(day as OperatingDay)
+      );
+    }
+
+    for (const day of OPERATING_DAYS) {
+      const escapedLabel = day.label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const abbreviation = new RegExp(
+        `(?:^|[\\s,，/])${escapedLabel}(?=$|[\\s,，/])`
+      );
+      if (raw.includes(day.name) || abbreviation.test(raw)) {
+        days.add(day.value);
+      }
+    }
+  }
+
+  if (allDay && days.size === 0) {
+    OPERATING_DAYS.forEach((day) => days.add(day.value));
+  }
+
+  const times = raw.match(/(\d{1,2}:\d{2})\s*[-–]\s*(\d{1,2}:\d{2})/);
+  const hasRecognizedSchedule = days.size > 0 || allDay || Boolean(times);
+
+  return {
+    days: OPERATING_DAYS.filter((day) => days.has(day.value)).map(
+      (day) => day.value
+    ),
+    open_time: times?.[1] || "",
+    close_time: times?.[2] || "",
+    all_day: allDay,
+    legacy_text: raw && !hasRecognizedSchedule ? raw : "",
+  };
+}
+
+function formatOperatingSchedule(schedule: OperatingSchedule): string {
+  const selectedDays = OPERATING_DAYS.filter((day) =>
+    schedule.days.includes(day.value)
+  );
+  const weekdays = ["mon", "tue", "wed", "thu", "fri"];
+  const dayLabel =
+    selectedDays.length === OPERATING_DAYS.length
+      ? "ทุกวัน"
+      : weekdays.every((day) => schedule.days.includes(day as OperatingDay)) &&
+          schedule.days.length === weekdays.length
+        ? "จ.-ศ."
+        : selectedDays.map((day) => day.label).join(", ");
+  const parts: string[] = [];
+
+  if (dayLabel) parts.push(dayLabel);
+  if (schedule.all_day) {
+    parts.push("ตลอด 24 ชั่วโมง");
+  } else if (schedule.open_time || schedule.close_time) {
+    parts.push(
+      `${schedule.open_time || "--:--"} - ${schedule.close_time || "--:--"} น.`
+    );
+  }
+
+  return parts.join(" ") || schedule.legacy_text;
+}
+
+function getOperatingScheduleError(schedule: OperatingSchedule): string {
+  if (schedule.legacy_text) return "";
+  const hasTime = Boolean(schedule.open_time || schedule.close_time);
+  if ((hasTime || schedule.all_day) && schedule.days.length === 0) {
+    return "กรุณาเลือกวันที่เปิดบริการ";
+  }
+  if (
+    schedule.days.length > 0 &&
+    !schedule.all_day &&
+    (!schedule.open_time || !schedule.close_time)
+  ) {
+    return "กรุณาระบุเวลาเปิดและเวลาปิดให้ครบ";
+  }
+  return "";
+}
+
+function OperatingScheduleFields({
+  schedule,
+  onChange,
+}: {
+  schedule: OperatingSchedule;
+  onChange: (schedule: OperatingSchedule) => void;
+}) {
+  const updateSchedule = (updates: Partial<OperatingSchedule>) => {
+    onChange({ ...schedule, ...updates, legacy_text: "" });
+  };
+
+  const toggleDay = (day: OperatingDay) => {
+    const selected = new Set(schedule.days);
+    if (selected.has(day)) {
+      selected.delete(day);
+    } else {
+      selected.add(day);
+    }
+    updateSchedule({
+      days: OPERATING_DAYS.filter((item) => selected.has(item.value)).map(
+        (item) => item.value
+      ),
+    });
+  };
+
+  return (
+    <div className="space-y-2 rounded-lg border border-slate-200 bg-white p-2.5">
+      <div>
+        <p className="mb-1.5 text-[11px] font-bold text-slate-600">
+          วันเปิดบริการ
+        </p>
+        <div className="flex flex-wrap gap-1.5">
+          {OPERATING_DAYS.map((day) => {
+            const selected = schedule.days.includes(day.value);
+            return (
+              <button
+                key={day.value}
+                type="button"
+                aria-pressed={selected}
+                onClick={() => toggleDay(day.value)}
+                className={`min-h-[30px] min-w-[38px] rounded-lg border px-2 text-[11px] font-bold transition-colors ${
+                  selected
+                    ? "border-[#0F766E] bg-[#0F766E] text-white"
+                    : "border-slate-200 bg-white text-slate-600 hover:border-teal-300 hover:bg-teal-50"
+                }`}
+              >
+                {day.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="text-[11px] font-bold text-slate-600">
+          เวลาเปิด - ปิดบริการ
+        </p>
+        <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-semibold text-slate-600">
+          <input
+            type="checkbox"
+            checked={schedule.all_day}
+            onChange={(e) => {
+              const checked = e.target.checked;
+              updateSchedule({
+                all_day: checked,
+                days:
+                  checked && schedule.days.length === 0
+                    ? OPERATING_DAYS.map((day) => day.value)
+                    : schedule.days,
+              });
+            }}
+            className="rounded border-slate-300 text-[#0F766E] focus:ring-[#0F766E]"
+          />
+          เปิด 24 ชั่วโมง
+        </label>
+      </div>
+
+      {schedule.all_day ? (
+        <div className="rounded-lg bg-teal-50 px-3 py-2 text-[11px] font-medium text-[#0F766E]">
+          เปิดบริการตลอด 24 ชั่วโมงในวันที่เลือก
+        </div>
+      ) : (
+        <div className="grid grid-cols-2 gap-2">
+          <label className="block text-[11px] font-semibold text-slate-600">
+            ตั้งแต่
+            <input
+              type="time"
+              required={schedule.days.length > 0}
+              value={schedule.open_time}
+              onChange={(e) =>
+                updateSchedule({ open_time: e.target.value })
+              }
+              className="mt-1 min-h-[36px] w-full rounded-lg border border-slate-200 bg-white px-2 text-xs focus:border-[#0F766E] focus:outline-none"
+            />
+          </label>
+          <label className="block text-[11px] font-semibold text-slate-600">
+            ถึง
+            <input
+              type="time"
+              required={schedule.days.length > 0}
+              value={schedule.close_time}
+              onChange={(e) =>
+                updateSchedule({ close_time: e.target.value })
+              }
+              className="mt-1 min-h-[36px] w-full rounded-lg border border-slate-200 bg-white px-2 text-xs focus:border-[#0F766E] focus:outline-none"
+            />
+          </label>
+        </div>
+      )}
+
+      {schedule.legacy_text && (
+        <p className="rounded-lg bg-amber-50 px-3 py-2 text-[11px] text-amber-800">
+          ข้อมูลเวลาเดิม: {schedule.legacy_text} — เลือกวันหรือเวลาเพื่อแก้ไข
+        </p>
+      )}
+    </div>
+  );
+}
+
 function getServiceStatusMeta(status?: string) {
   return (
     SERVICE_STATUS_OPTIONS.find((opt) => opt.value === status) ??
@@ -89,6 +314,57 @@ function normalizeFloorName(raw: string): string {
   return `ชั้น ${t}`;
 }
 
+function parseFloorCount(floorRange: string): number {
+  const match = (floorRange || "").match(/\d+/g);
+  if (!match?.length) return 0;
+  return Math.max(...match.map((value) => Number(value)).filter((value) => Number.isFinite(value)));
+}
+
+function parseFloorGuide(indoorGuide: string, floorCount: number): string[] {
+  const values = Array.from({ length: floorCount }, () => "");
+  const guide = (indoorGuide || "").trim();
+  if (!guide) return values;
+
+  const lines = guide.split(/\r?\n/);
+  let foundFloorLine = false;
+  for (const line of lines) {
+    const match = line.match(/^ชั้น\s*(\d+)\s*(?:[:：]\s*)?(.*)$/);
+    if (!match) continue;
+    const floorNumber = Number(match[1]);
+    if (floorNumber >= 1 && floorNumber <= floorCount) {
+      values[floorNumber - 1] = match[2].trim();
+      foundFloorLine = true;
+    }
+  }
+
+  if (!foundFloorLine) values[0] = guide;
+  return values;
+}
+
+function buildFloorGuide(values: string[]): string {
+  return values
+    .map((value, index) =>
+      value.trim() ? `ชั้น ${index + 1}: ${value.trim()}` : ""
+    )
+    .filter(Boolean)
+    .join("\n");
+}
+
+function getBuildingFloorOptions(floorRange: string): string[] {
+  const range = (floorRange || "").trim();
+  const count = parseFloorCount(range);
+  const options: string[] = [];
+  const upper = range.toUpperCase();
+
+  if (/\bG\b/.test(upper) || /ชั้น\s*G\b/i.test(upper)) {
+    options.push("ชั้น G");
+  }
+  for (let floor = 1; floor <= count; floor++) {
+    options.push(`ชั้น ${floor}`);
+  }
+  return Array.from(new Set(options));
+}
+
 function floorSortRank(floor: string): number {
   const clean = floor.replace(/^ชั้น\s*/i, "").trim().toUpperCase();
   if (!clean || clean === "ไม่ระบุชั้น") return 999;
@@ -101,7 +377,6 @@ function floorSortRank(floor: string): number {
 interface BuildingForm {
   id: number | null;
   name: string;
-  building_code: string;
   badge_label: string;
   floor_range: string;
   service_status: "open" | "open_24h" | "maintenance";
@@ -112,6 +387,18 @@ interface BuildingForm {
   image_urls: string[];
   lat: number;
   lng: number;
+  floor_departments: BuildingDepartmentForm[];
+  departments_to_delete: number[];
+}
+
+interface BuildingDepartmentForm {
+  id: number | null;
+  name: string;
+  floor: string;
+  schedule: OperatingSchedule;
+  phone: string;
+  keywords: string;
+  category_id: number | null;
 }
 
 interface CategoryForm {
@@ -127,9 +414,10 @@ interface CategoryForm {
 interface DepartmentForm {
   id: number | null;
   node_id: number;
+  category_id: number | null;
   name: string;
   floor: string;
-  operating_hours: string;
+  schedule: OperatingSchedule;
   phone: string;
   keywords: string;
 }
@@ -156,21 +444,22 @@ export default function AdminBuildingsWorkspacePage() {
   const [selectedCatId, setSelectedCatId] = useState<number | "all">("all");
   const [onlyIncomplete, setOnlyIncomplete] = useState(false);
   const [searchText, setSearchText] = useState("");
+  const [searchSuggestionsOpen, setSearchSuggestionsOpen] = useState(false);
+  const [highlightedSearchSuggestion, setHighlightedSearchSuggestion] =
+    useState(-1);
+  const searchWrapperRef = useRef<HTMLDivElement | null>(null);
   const [selectedBuildingId, setSelectedBuildingId] = useState<number | null>(
     null
   );
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
 
-  // Per-building Floor Builder state (allows creating empty floor cards & quick inline tag entry)
+  // Per-building Floor Builder state (allows creating empty floor cards)
   const [customEmptyFloors, setCustomEmptyFloors] = useState<
     Record<number, string[]>
   >({});
   const [newFloorDraft, setNewFloorDraft] = useState("");
   const [addingFloorOpen, setAddingFloorOpen] = useState(false);
-  const [quickRoomInputs, setQuickRoomInputs] = useState<
-    Record<string, string>
-  >({});
-  const [savingFloorKey, setSavingFloorKey] = useState<string | null>(null);
+  const [viewingFloor, setViewingFloor] = useState<string | null>(null);
 
   // Multi-photo preview & upload progress
   const [activePhotoIndex, setActivePhotoIndex] = useState(0);
@@ -297,10 +586,102 @@ export default function AdminBuildingsWorkspacePage() {
     });
   }, [buildings, selectedCatId, onlyIncomplete, qLower, deptsByNodeId]);
 
+  const searchSuggestions = useMemo(() => {
+    if (!qLower) return [];
+
+    const suggestions: {
+      id: string;
+      building: MapNode;
+      text: string;
+      detail: string;
+      isDepartment: boolean;
+    }[] = [];
+
+    for (const building of filteredBuildings) {
+      const buildingMatches = `${building.name} ${building.building_code || ""} ${building.badge_label || ""}`
+        .toLowerCase()
+        .includes(qLower);
+      const matchedDepartments = (deptsByNodeId.get(building.id) ?? []).filter(
+        (department) =>
+          `${department.name} ${department.floor} ${department.keywords}`
+            .toLowerCase()
+            .includes(qLower)
+      );
+
+      if (buildingMatches) {
+        suggestions.push({
+          id: `building-${building.id}`,
+          building,
+          text: building.name,
+          detail: "อาคาร",
+          isDepartment: false,
+        });
+      }
+
+      for (const department of matchedDepartments) {
+        suggestions.push({
+          id: `department-${department.id}`,
+          building,
+          text: department.name,
+          detail: `${building.name}${department.floor ? ` • ${department.floor}` : ""}`,
+          isDepartment: true,
+        });
+      }
+
+      if (!buildingMatches && matchedDepartments.length === 0) {
+        suggestions.push({
+          id: `building-${building.id}`,
+          building,
+          text: building.name,
+          detail: "อาคารที่ตรงกับคำค้นหา",
+          isDepartment: false,
+        });
+      }
+    }
+
+    return suggestions.slice(0, 6);
+  }, [qLower, filteredBuildings, deptsByNodeId]);
+
   const selectedBuilding = useMemo(
     () => buildings.find((b) => b.id === selectedBuildingId) ?? null,
     [buildings, selectedBuildingId]
   );
+
+  const selectSearchSuggestion = (suggestionIndex: number) => {
+    const suggestion = searchSuggestions[suggestionIndex];
+    if (!suggestion) return;
+
+    setSearchText(suggestion.text);
+    setSelectedBuildingId(suggestion.building.id);
+    setMobileDetailOpen(true);
+    setSearchSuggestionsOpen(false);
+    setHighlightedSearchSuggestion(-1);
+  };
+
+  const handleSearchKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    if (event.key === "Escape") {
+      setSearchSuggestionsOpen(false);
+      setHighlightedSearchSuggestion(-1);
+      return;
+    }
+
+    if (!searchSuggestionsOpen || searchSuggestions.length === 0) return;
+
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      setHighlightedSearchSuggestion((current) =>
+        current < searchSuggestions.length - 1 ? current + 1 : 0
+      );
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      setHighlightedSearchSuggestion((current) =>
+        current > 0 ? current - 1 : searchSuggestions.length - 1
+      );
+    } else if (event.key === "Enter" && highlightedSearchSuggestion >= 0) {
+      event.preventDefault();
+      selectSearchSuggestion(highlightedSearchSuggestion);
+    }
+  };
 
   const selectedImages = useMemo(
     () => (selectedBuilding ? getBuildingImages(selectedBuilding) : []),
@@ -336,6 +717,12 @@ export default function AdminBuildingsWorkspacePage() {
       const norm = normalizeFloorName(fl);
       if (!grouped.has(norm)) {
         grouped.set(norm, []);
+      }
+    }
+
+    for (const fl of getBuildingFloorOptions(selectedBuilding.floor_range || "")) {
+      if (!grouped.has(fl)) {
+        grouped.set(fl, []);
       }
     }
 
@@ -444,54 +831,12 @@ export default function AdminBuildingsWorkspacePage() {
     setAddingFloorOpen(false);
   };
 
-  const handleQuickAddRooms = async (
-    buildingId: number,
-    floorLabel: string
-  ) => {
-    const key = `${buildingId}::${floorLabel}`;
-    const raw = (quickRoomInputs[key] || "").trim();
-    if (!raw) return;
-
-    const roomNames = raw
-      .split(/[,，\n]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (roomNames.length === 0) return;
-
-    setSavingFloorKey(key);
-    try {
-      for (const roomName of roomNames) {
-        await api.post("/api/admin/departments", {
-          node_id: buildingId,
-          name: roomName,
-          floor: floorLabel,
-          operating_hours: "",
-          phone: "",
-          keywords: "",
-        });
-      }
-      setQuickRoomInputs((prev) => ({ ...prev, [key]: "" }));
-      showToast(
-        "success",
-        roomNames.length === 1
-          ? `เพิ่ม "${roomNames[0]}" ใน${floorLabel}แล้ว`
-          : `เพิ่ม ${roomNames.length} ห้อง/แผนกใน${floorLabel}แล้ว`
-      );
-      await loadAll();
-    } catch (err) {
-      showToast("error", extractApiError(err, "ไม่สามารถเพิ่มห้อง/แผนกได้"));
-    } finally {
-      setSavingFloorKey(null);
-    }
-  };
-
   const openEditBuildingModal = (b?: MapNode) => {
     if (b) {
       const imgs = getBuildingImages(b);
       setBuildingModal({
         id: b.id,
         name: b.name || "",
-        building_code: b.building_code || `BLD-${String(b.id).padStart(2, "0")}`,
         badge_label: b.badge_label || "",
         floor_range: b.floor_range || "",
         service_status:
@@ -503,12 +848,21 @@ export default function AdminBuildingsWorkspacePage() {
         image_urls: imgs,
         lat: b.lat,
         lng: b.lng,
+        floor_departments: (deptsByNodeId.get(b.id) ?? []).map((dept) => ({
+          id: dept.id,
+          name: dept.name || "",
+          floor: normalizeFloorName(dept.floor),
+          schedule: parseOperatingSchedule(dept.operating_hours || ""),
+          phone: dept.phone || "",
+          keywords: dept.keywords || "",
+          category_id: dept.category_id ?? null,
+        })),
+        departments_to_delete: [],
       });
     } else {
       setBuildingModal({
         id: null,
         name: "",
-        building_code: "",
         badge_label: "",
         floor_range: "",
         service_status: "open",
@@ -520,6 +874,8 @@ export default function AdminBuildingsWorkspacePage() {
         image_urls: [],
         lat: HOSPITAL_CENTER[0],
         lng: HOSPITAL_CENTER[1],
+        floor_departments: [],
+        departments_to_delete: [],
       });
     }
   };
@@ -530,12 +886,19 @@ export default function AdminBuildingsWorkspacePage() {
       showToast("error", "กรุณากรอกชื่ออาคาร");
       return;
     }
+    const invalidSchedule = buildingModal.floor_departments
+      .filter((department) => department.name.trim())
+      .map((department) => getOperatingScheduleError(department.schedule))
+      .find(Boolean);
+    if (invalidSchedule) {
+      showToast("error", invalidSchedule);
+      return;
+    }
     setIsSaving(true);
     try {
       const payload = {
         name: buildingModal.name.trim(),
         is_building: true,
-        building_code: buildingModal.building_code.trim(),
         badge_label: buildingModal.badge_label.trim(),
         floor_range: buildingModal.floor_range.trim(),
         service_status: buildingModal.service_status,
@@ -548,17 +911,84 @@ export default function AdminBuildingsWorkspacePage() {
         lat: Number(buildingModal.lat),
         lng: Number(buildingModal.lng),
       };
-      if (buildingModal.id) {
-        await api.put(`/api/admin/nodes/${buildingModal.id}`, payload);
-        showToast("success", "บันทึกข้อมูลอาคารเรียบร้อยแล้ว");
+      let buildingId = buildingModal.id;
+      if (buildingId) {
+        await api.put(`/api/admin/nodes/${buildingId}`, payload);
       } else {
         const res = await api.post<MapNode>("/api/admin/nodes", payload);
         if (res.data?.id) {
-          setSelectedBuildingId(res.data.id);
+          buildingId = res.data.id;
+          setBuildingModal((current) =>
+            current ? { ...current, id: res.data.id } : current
+          );
+          setSelectedBuildingId(buildingId);
           setMobileDetailOpen(true);
+        } else {
+          throw new Error("ไม่พบรหัสอาคารหลังจากสร้างอาคาร");
         }
-        showToast("success", "เพิ่มอาคารใหม่เรียบร้อยแล้ว");
       }
+
+      if (!buildingId) {
+        throw new Error("ไม่สามารถระบุอาคารเพื่อบันทึกข้อมูลห้อง/แผนกได้");
+      }
+
+      const savedFloorDepartments = [...buildingModal.floor_departments];
+      for (let index = 0; index < savedFloorDepartments.length; index += 1) {
+        const department = savedFloorDepartments[index];
+        if (!department.name.trim()) continue;
+        const departmentPayload = {
+          node_id: buildingId,
+          name: department.name.trim(),
+          floor: normalizeFloorName(department.floor),
+          operating_hours: formatOperatingSchedule(department.schedule),
+          phone: department.phone.trim(),
+          keywords: department.keywords.trim(),
+          category_id: department.category_id,
+          clear_category: department.category_id === null,
+        };
+        if (department.id) {
+          await api.put(
+            `/api/admin/departments/${department.id}`,
+            departmentPayload
+          );
+        } else {
+          const res = await api.post<Department>(
+            "/api/admin/departments",
+            departmentPayload
+          );
+          savedFloorDepartments[index] = {
+            ...department,
+            id: res.data.id,
+          };
+          setBuildingModal((current) =>
+            current
+              ? { ...current, floor_departments: savedFloorDepartments }
+              : current
+          );
+        }
+      }
+
+      for (const departmentId of buildingModal.departments_to_delete) {
+        await api.delete(`/api/admin/departments/${departmentId}`);
+        setBuildingModal((current) =>
+          current
+            ? {
+                ...current,
+                departments_to_delete:
+                  current.departments_to_delete.filter(
+                    (id) => id !== departmentId
+                  ),
+              }
+            : current
+        );
+      }
+
+      showToast(
+        "success",
+        buildingModal.id
+          ? "บันทึกข้อมูลอาคารเรียบร้อยแล้ว"
+          : "เพิ่มอาคารใหม่เรียบร้อยแล้ว"
+      );
       setBuildingModal(null);
       await loadAll();
     } catch (err) {
@@ -566,6 +996,55 @@ export default function AdminBuildingsWorkspacePage() {
     } finally {
       setIsSaving(false);
     }
+  };
+
+  const updateBuildingDepartment = (
+    index: number,
+    updates: Partial<BuildingDepartmentForm>
+  ) => {
+    if (!buildingModal) return;
+    setBuildingModal({
+      ...buildingModal,
+      floor_departments: buildingModal.floor_departments.map(
+        (department, departmentIndex) =>
+          departmentIndex === index
+            ? { ...department, ...updates }
+            : department
+      ),
+    });
+  };
+
+  const addBuildingDepartment = (floor: string) => {
+    if (!buildingModal) return;
+    setBuildingModal({
+      ...buildingModal,
+      floor_departments: [
+        ...buildingModal.floor_departments,
+        {
+          id: null,
+          name: "",
+          floor,
+          schedule: parseOperatingSchedule(""),
+          phone: "",
+          keywords: "",
+          category_id: null,
+        },
+      ],
+    });
+  };
+
+  const removeBuildingDepartment = (index: number) => {
+    if (!buildingModal) return;
+    const department = buildingModal.floor_departments[index];
+    setBuildingModal({
+      ...buildingModal,
+      floor_departments: buildingModal.floor_departments.filter(
+        (_, departmentIndex) => departmentIndex !== index
+      ),
+      departments_to_delete: department?.id
+        ? [...buildingModal.departments_to_delete, department.id]
+        : buildingModal.departments_to_delete,
+    });
   };
 
   const handleQuickStatusChange = async (
@@ -643,25 +1122,44 @@ export default function AdminBuildingsWorkspacePage() {
       showToast("error", "กรุณากรอกชื่อห้อง/แผนกให้ครบถ้วน");
       return;
     }
+    const scheduleError = getOperatingScheduleError(deptModal.schedule);
+    if (scheduleError) {
+      showToast("error", scheduleError);
+      return;
+    }
     setIsSaving(true);
     try {
+      const isEditing = deptModal.id !== null;
       const payload = {
         node_id: Number(deptModal.node_id),
+        category_id: deptModal.category_id,
+        clear_category: deptModal.category_id === null,
         name: deptModal.name.trim(),
         floor: normalizeFloorName(deptModal.floor),
-        operating_hours: deptModal.operating_hours.trim(),
+        operating_hours: formatOperatingSchedule(deptModal.schedule),
         phone: deptModal.phone.trim(),
         keywords: deptModal.keywords.trim(),
       };
-      if (deptModal.id) {
-        await api.put(`/api/admin/departments/${deptModal.id}`, payload);
-        showToast("success", "อัปเดตข้อมูลห้อง/แผนกเรียบร้อยแล้ว");
-      } else {
-        await api.post("/api/admin/departments", payload);
-        showToast("success", "เพิ่มห้อง/แผนกเรียบร้อยแล้ว");
+      const response = isEditing
+        ? await api.put<Department>(
+            `/api/admin/departments/${deptModal.id}`,
+            payload
+          )
+        : await api.post<Department>("/api/admin/departments", payload);
+      if (!response.data?.id) {
+        throw new Error("ไม่พบข้อมูลห้อง/แผนกหลังจากบันทึก");
       }
+      setDepartments((current) => [
+        ...current.filter((department) => department.id !== response.data.id),
+        response.data,
+      ]);
+      showToast(
+        "success",
+        isEditing
+          ? "อัปเดตข้อมูลห้อง/แผนกเรียบร้อยแล้ว"
+          : "เพิ่มห้อง/แผนกเรียบร้อยแล้ว"
+      );
       setDeptModal(null);
-      await loadAll();
     } catch (err) {
       showToast("error", extractApiError(err, "ไม่สามารถบันทึกห้อง/แผนกได้"));
     } finally {
@@ -755,15 +1253,27 @@ export default function AdminBuildingsWorkspacePage() {
       JSON.stringify(spModal) !== spInitRef.current
   );
 
+  const unsavedFormDetails = [
+    isBuildingModalDirty &&
+      `อาคาร${buildingModal?.id ? "ที่กำลังแก้ไข" : "ใหม่"}: ${buildingModal?.name.trim() || "ยังไม่ระบุชื่อ"}`,
+    isCatModalDirty &&
+      `หมวดหมู่${catModal?.id ? "ที่กำลังแก้ไข" : "ใหม่"}: ${catModal?.name.trim() || "ยังไม่ระบุชื่อ"}`,
+    isDeptModalDirty &&
+      `แผนก${deptModal?.id ? "ที่กำลังแก้ไข" : "ใหม่"}: ${deptModal?.name.trim() || "ยังไม่ระบุชื่อ"} (${deptModal?.floor || "ไม่ระบุชั้น"})`,
+    isSpModalDirty &&
+      `จุดบริการ${spModal?.id ? "ที่กำลังแก้ไข" : "ใหม่"}: ${spModal?.name.trim() || "ยังไม่ระบุชื่อ"}`,
+  ]
+    .filter((detail): detail is string => Boolean(detail))
+    .join("\n");
+
   useUnsavedGuard("admin-workspace-form", {
     isDirty:
       isBuildingModalDirty ||
       isCatModalDirty ||
       isDeptModalDirty ||
       isSpModalDirty,
-    title: "ยังไม่ได้บันทึกข้อมูลที่แก้ไข",
-    description:
-      "มีการแก้ไขข้อมูลอาคาร แผนก หรือจุดบริการค้างอยู่ หากออกจากหน้านี้ข้อมูลที่ยังไม่บันทึกจะสูญหาย",
+    title: "รายการที่ยังไม่ได้บันทึก",
+    description: unsavedFormDetails,
     confirmLabel: "ออกโดยไม่บันทึก",
     cancelLabel: "อยู่ต่อเพื่อบันทึก",
   });
@@ -878,7 +1388,7 @@ export default function AdminBuildingsWorkspacePage() {
     : 0;
 
   return (
-    <div className="flex-1 min-h-0 overflow-y-auto bg-[#F8FAFC] pb-20 md:pb-8">
+    <div className="flex-1 min-h-0 overflow-y-auto lg:overflow-hidden bg-[#F8FAFC] pb-20 md:pb-8">
       {/* Toast Notification */}
       {toast && (
         <div
@@ -896,9 +1406,9 @@ export default function AdminBuildingsWorkspacePage() {
         </div>
       )}
 
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 py-4 sm:py-5 space-y-4">
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 py-4 sm:py-5 space-y-4 lg:h-full lg:min-h-0 lg:flex lg:flex-col lg:gap-4 lg:space-y-0">
         {/* Header & Mode Switch */}
-        <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-3 lg:shrink-0">
           <div>
             <h1 className="font-heading text-xl sm:text-2xl font-bold text-[#0F172A]">
               ข้อมูลตึก & แผนก
@@ -949,7 +1459,7 @@ export default function AdminBuildingsWorkspacePage() {
         {mode === "buildings" && (
           <>
             {/* Compact Category & Search Bar */}
-            <section className="rounded-2xl bg-white border border-slate-200 p-3.5 shadow-xs space-y-3">
+            <section className="sticky top-0 z-20 rounded-2xl bg-white border border-slate-200 p-3.5 shadow-xs space-y-3 lg:shrink-0">
               <div className="flex items-center justify-between gap-2 flex-wrap">
                 <div className="flex items-center gap-2 flex-wrap">
                   <Layers className="w-4 h-4 text-[#0F766E]" />
@@ -1066,46 +1576,123 @@ export default function AdminBuildingsWorkspacePage() {
               </div>
 
               {/* Search Bar */}
-              <div className="relative">
+              <div
+                ref={searchWrapperRef}
+                className="relative"
+                onBlur={(event) => {
+                  if (
+                    !(event.relatedTarget instanceof Node) ||
+                    !event.currentTarget.contains(event.relatedTarget)
+                  ) {
+                    setSearchSuggestionsOpen(false);
+                    setHighlightedSearchSuggestion(-1);
+                  }
+                }}
+              >
                 <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
                 <input
                   type="text"
                   value={searchText}
-                  onChange={(e) => setSearchText(e.target.value)}
+                  onFocus={() => setSearchSuggestionsOpen(true)}
+                  onChange={(e) => {
+                    setSearchText(e.target.value);
+                    setSearchSuggestionsOpen(true);
+                    setHighlightedSearchSuggestion(-1);
+                  }}
+                  onKeyDown={handleSearchKeyDown}
                   placeholder="ค้นหาชื่อตึก, ห้อง, แผนก เช่น ห้องเอกซเรย์, ห้องผ่าตัด..."
+                  role="combobox"
+                  aria-label="ค้นหาชื่อตึก ห้อง หรือแผนก"
+                  aria-expanded={searchSuggestionsOpen && qLower.length > 0}
+                  aria-controls="admin-building-search-suggestions"
+                  aria-haspopup="listbox"
+                  aria-autocomplete="list"
+                  autoComplete="off"
                   className="w-full min-h-[42px] pl-10 pr-9 rounded-xl bg-slate-50 border border-slate-200 text-sm text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-[#0F766E] focus:bg-white transition-colors"
                 />
                 {searchText && (
                   <button
                     type="button"
-                    onClick={() => setSearchText("")}
+                    onClick={() => {
+                      setSearchText("");
+                      setSearchSuggestionsOpen(false);
+                      setHighlightedSearchSuggestion(-1);
+                    }}
                     aria-label="ล้างคำค้นหา"
                     className="absolute right-2.5 top-1/2 -translate-y-1/2 w-7 h-7 rounded-lg hover:bg-slate-200 text-slate-500 flex items-center justify-center cursor-pointer"
                   >
                     <X className="w-3.5 h-3.5" />
                   </button>
                 )}
+                {searchSuggestionsOpen && qLower && (
+                  <div
+                    id="admin-building-search-suggestions"
+                    role="listbox"
+                    className="absolute left-0 right-0 top-[calc(100%+6px)] z-50 rounded-xl bg-white border border-slate-200 shadow-[0_12px_30px_rgba(15,23,42,0.14)] overflow-hidden"
+                  >
+                    {searchSuggestions.length > 0 ? (
+                      <ul className="max-h-64 overflow-y-auto divide-y divide-slate-100">
+                        {searchSuggestions.map((suggestion, index) => (
+                          <li
+                            key={suggestion.id}
+                            role="option"
+                            aria-selected={highlightedSearchSuggestion === index}
+                          >
+                            <button
+                              type="button"
+                              onMouseDown={(event) => event.preventDefault()}
+                              onClick={() => selectSearchSuggestion(index)}
+                              className={`w-full px-3.5 py-2.5 text-left flex items-center gap-2.5 transition-colors cursor-pointer ${
+                                highlightedSearchSuggestion === index
+                                  ? "bg-teal-50"
+                                  : "hover:bg-slate-50"
+                              }`}
+                            >
+                              {suggestion.isDepartment ? (
+                                <Stethoscope className="w-4 h-4 shrink-0 text-[#0F766E]" />
+                              ) : (
+                                <Building2 className="w-4 h-4 shrink-0 text-[#0F766E]" />
+                              )}
+                              <span className="min-w-0 flex-1">
+                                <span className="block text-sm font-semibold text-slate-800 truncate">
+                                  {suggestion.text}
+                                </span>
+                                <span className="block text-xs text-slate-500 truncate">
+                                  {suggestion.detail}
+                                </span>
+                              </span>
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <p className="px-4 py-3 text-sm text-slate-500">
+                        ไม่พบอาคารหรือห้อง/แผนกที่ตรงกับคำค้นหา
+                      </p>
+                    )}
+                  </div>
+                )}
               </div>
             </section>
 
             {isLoading ? (
-              <div className="rounded-2xl bg-white border border-slate-200 p-12 flex flex-col items-center justify-center gap-2 text-slate-500">
+              <div className="rounded-2xl bg-white border border-slate-200 p-12 flex flex-col items-center justify-center gap-2 text-slate-500 lg:flex-1 lg:min-h-0">
                 <Loader2 className="w-7 h-7 animate-spin text-[#0F766E]" />
                 <span className="text-sm font-medium">
                   กำลังโหลดข้อมูลอาคารและห้อง/แผนก...
                 </span>
               </div>
             ) : (
-              <div className="grid grid-cols-1 lg:grid-cols-[380px_1fr] gap-4 items-start">
+              <div className="grid grid-cols-1 lg:grid-cols-[380px_1fr] lg:grid-rows-1 gap-4 items-start lg:flex-1 lg:min-h-0 lg:items-stretch">
                 {/* LEFT COLUMN: Clean Per-Building List */}
                 <div
-                  className={`space-y-2.5 ${mobileDetailOpen ? "hidden lg:block" : "block"
+                  className={`space-y-2.5 lg:h-full lg:min-h-0 lg:overflow-y-auto lg:pb-2 ${mobileDetailOpen ? "hidden lg:block" : "block"
                     }`}
                 >
                   <button
                     type="button"
                     onClick={() => openEditBuildingModal()}
-                    className="w-full min-h-[44px] rounded-2xl bg-[#0F766E] hover:bg-[#115E59] text-white text-sm font-bold inline-flex items-center justify-center gap-2 shadow-sm transition-colors cursor-pointer"
+                    className="sticky top-0 z-10 w-full min-h-[44px] rounded-2xl bg-[#0F766E] hover:bg-[#115E59] text-white text-sm font-bold inline-flex items-center justify-center gap-2 shadow-sm transition-colors cursor-pointer"
                   >
                     <Plus className="w-4 h-4" />
                     <span>เพิ่มตึกใหม่</span>
@@ -1208,7 +1795,7 @@ export default function AdminBuildingsWorkspacePage() {
 
                 {/* RIGHT COLUMN: Dedicated Per-Building Profile + Multi-Photo + Floor Tag Builder */}
                 <div
-                  className={`${mobileDetailOpen ? "block" : "hidden lg:block"
+                  className={`lg:h-full lg:min-h-0 lg:overflow-y-auto ${mobileDetailOpen ? "block" : "hidden lg:block"
                     }`}
                 >
                   {selectedBuilding ? (
@@ -1531,12 +2118,6 @@ export default function AdminBuildingsWorkspacePage() {
                           ) : (
                             <div className="space-y-3">
                               {floorSections.map(({ floor, items }) => {
-                                const floorKey = `${selectedBuilding.id}::${floor}`;
-                                const inputVal =
-                                  quickRoomInputs[floorKey] ?? "";
-                                const isAddingThis =
-                                  savingFloorKey === floorKey;
-
                                 return (
                                   <div
                                     key={floor}
@@ -1557,7 +2138,7 @@ export default function AdminBuildingsWorkspacePage() {
                                     <div className="flex flex-wrap gap-1.5">
                                       {items.length === 0 ? (
                                         <span className="text-xs text-slate-400 italic">
-                                          ยังไม่มีห้องในชั้นนี้ พิมพ์ด้านล่างเพื่อเพิ่มได้เลย
+                                          ยังไม่มีห้อง/แผนกในชั้นนี้
                                         </span>
                                       ) : (
                                         items.map((dept) => (
@@ -1571,10 +2152,14 @@ export default function AdminBuildingsWorkspacePage() {
                                                 setDeptModal({
                                                   id: dept.id,
                                                   node_id: dept.node_id,
+                                                  category_id:
+                                                    dept.category_id ?? null,
                                                   name: dept.name,
                                                   floor: dept.floor || floor,
-                                                  operating_hours:
-                                                    dept.operating_hours || "",
+                                                  schedule:
+                                                    parseOperatingSchedule(
+                                                      dept.operating_hours || ""
+                                                    ),
                                                   phone: dept.phone || "",
                                                   keywords: dept.keywords || "",
                                                 })
@@ -1603,50 +2188,19 @@ export default function AdminBuildingsWorkspacePage() {
                                       )}
                                     </div>
 
-                                    {/* Inline Quick-Add Room Tag Bar */}
-                                    <div className="flex items-center gap-1.5 pt-1">
-                                      <input
-                                        type="text"
-                                        value={inputVal}
-                                        onChange={(e) =>
-                                          setQuickRoomInputs((prev) => ({
-                                            ...prev,
-                                            [floorKey]: e.target.value,
-                                          }))
-                                        }
-                                        onKeyDown={(e) => {
-                                          if (e.key === "Enter") {
-                                            e.preventDefault();
-                                            handleQuickAddRooms(
-                                              selectedBuilding.id,
-                                              floor
-                                            );
-                                          }
-                                        }}
-                                        placeholder={`เพิ่มห้อง/แผนกใน${floor} เช่น ห้องเอกซเรย์, ห้องผ่าตัด...`}
-                                        className="flex-1 min-h-[36px] px-3 rounded-xl bg-white border border-slate-200 text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-[#0F766E]"
-                                      />
-                                      <button
-                                        type="button"
-                                        disabled={
-                                          isAddingThis || !inputVal.trim()
-                                        }
-                                        onClick={() =>
-                                          handleQuickAddRooms(
-                                            selectedBuilding.id,
-                                            floor
-                                          )
-                                        }
-                                        className="min-h-[36px] px-3 rounded-xl bg-teal-50 hover:bg-teal-100 disabled:opacity-50 border border-teal-200 text-xs font-bold text-[#0F766E] inline-flex items-center gap-1 cursor-pointer shrink-0"
-                                      >
-                                        {isAddingThis ? (
-                                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                        ) : (
-                                          <Plus className="w-3.5 h-3.5" />
-                                        )}
-                                        <span>เพิ่ม</span>
-                                      </button>
-                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() => setViewingFloor(floor)}
+                                      className="flex min-h-[38px] w-full items-center justify-between gap-2 rounded-xl border border-teal-200 bg-white px-3 text-left text-xs font-semibold text-[#0F766E] transition-colors hover:border-teal-300 hover:bg-teal-50"
+                                    >
+                                      <span className="inline-flex items-center gap-2">
+                                        <Eye className="h-4 w-4" />
+                                        ดูข้อมูล{floor}
+                                      </span>
+                                      <span className="text-[11px] text-slate-500">
+                                        {items.length} ห้อง/แผนก
+                                      </span>
+                                    </button>
                                   </div>
                                 );
                               })}
@@ -1712,7 +2266,7 @@ export default function AdminBuildingsWorkspacePage() {
 
         {/* ==================== SERVICE POINTS SUB-MODE ==================== */}
         {mode === "service_points" && (
-          <section className="space-y-4">
+          <section className="space-y-4 lg:flex-1 lg:min-h-0 lg:overflow-y-auto">
             <div className="flex items-center justify-between gap-3">
               <p className="text-sm text-slate-600">
                 สายด่วน จุดประชาสัมพันธ์ จุดยืมรถเข็น และบริการผู้ป่วยที่แสดงในแท็บ
@@ -1821,7 +2375,7 @@ export default function AdminBuildingsWorkspacePage() {
         <div className="fixed inset-0 z-[800] bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
           <form
             onSubmit={handleSaveBuilding}
-            className="w-full max-w-lg max-h-[90dvh] overflow-y-auto rounded-2xl bg-white shadow-2xl border border-slate-200"
+            className="w-full max-w-2xl max-h-[92dvh] overflow-y-auto rounded-2xl bg-white shadow-2xl border border-slate-200"
           >
             <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between sticky top-0 bg-white z-10">
               <h3 className="font-heading text-base font-bold text-[#0F172A]">
@@ -1853,27 +2407,17 @@ export default function AdminBuildingsWorkspacePage() {
                 />
               </div>
 
-              <div className="grid grid-cols-3 gap-2.5">
+              <div className="rounded-xl border border-teal-100 bg-teal-50/60 px-3 py-2 text-xs text-slate-600">
+                <span className="font-bold text-[#0F766E]">ลำดับการกรอก:</span>{" "}
+                1) กรอกชื่ออาคารและชื่อย่อ{" "}
+                2) เลือกจำนวนชั้น{" "}
+                3) กรอกข้อมูลแต่ละชั้นและคำค้นหาเพิ่มเติม
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1">
-                    รหัสอาคาร
-                  </label>
-                  <input
-                    type="text"
-                    value={buildingModal.building_code}
-                    onChange={(e) =>
-                      setBuildingModal({
-                        ...buildingModal,
-                        building_code: e.target.value,
-                      })
-                    }
-                    placeholder="BLD-08"
-                    className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 focus:outline-none focus:border-[#0F766E]"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">
-                    ป้ายย่อ (Badge)
+                    ชื่อย่อ (Badge)
                   </label>
                   <input
                     type="text"
@@ -1884,27 +2428,310 @@ export default function AdminBuildingsWorkspacePage() {
                         badge_label: e.target.value,
                       })
                     }
-                    placeholder="8 ชั้น / ER"
+                    placeholder="เช่น อาคาร 8 / ER"
                     className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 focus:outline-none focus:border-[#0F766E]"
                   />
                 </div>
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1">
-                    จำนวนชั้น
+                    จำนวนชั้น *
                   </label>
-                  <input
-                    type="text"
-                    value={buildingModal.floor_range}
+                  <select
+                    required
+                    value={parseFloorCount(buildingModal.floor_range) || ""}
                     onChange={(e) =>
                       setBuildingModal({
                         ...buildingModal,
-                        floor_range: e.target.value,
+                        floor_range: e.target.value ? `1 - ${e.target.value}` : "",
                       })
                     }
-                    placeholder="G - 7"
                     className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 focus:outline-none focus:border-[#0F766E]"
-                  />
+                  >
+                    <option value="">-- เลือกจำนวนชั้น --</option>
+                    {Array.from({ length: 30 }, (_, index) => index + 1).map(
+                      (count) => (
+                        <option key={count} value={count}>
+                          {count} ชั้น
+                        </option>
+                      )
+                    )}
+                  </select>
+                  <p className="mt-1 text-[10px] leading-4 text-slate-400">
+                    เลือกก่อนกรอกข้อมูลรายชั้น
+                  </p>
                 </div>
+              </div>
+
+              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3">
+                <div className="mb-2">
+                  <p className="text-xs font-bold text-slate-700">
+                    ห้อง / แผนกในแต่ละชั้น
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-slate-500">
+                    เพิ่มได้หลายรายการต่อชั้น พร้อมหมวดหมู่ เวลา เบอร์ติดต่อ และคำค้นหา
+                  </p>
+                  <p className="text-[11px] text-slate-400">
+                    รายการจะอยู่ในชั้นตามหัวข้อด้านบน ไม่ต้องเลือกชั้นซ้ำ
+                  </p>
+                </div>
+                {parseFloorCount(buildingModal.floor_range) > 0 ? (
+                  <div className="space-y-2.5">
+                    {Array.from(
+                      new Set([
+                        ...getBuildingFloorOptions(buildingModal.floor_range),
+                        ...buildingModal.floor_departments.map((department) =>
+                          normalizeFloorName(department.floor)
+                        ),
+                      ])
+                    ).map((floor) => {
+                      const floorDepartments =
+                        buildingModal.floor_departments
+                          .map((department, index) => ({
+                            department,
+                            index,
+                          }))
+                          .filter(
+                            ({ department }) =>
+                              normalizeFloorName(department.floor) === floor
+                          );
+
+                      return (
+                        <div
+                          key={floor}
+                          className="rounded-lg border border-slate-200 bg-white p-2.5"
+                        >
+                          <div className="mb-2 flex items-center justify-between">
+                            <p className="text-xs font-bold text-[#0F766E]">
+                              {floor}
+                            </p>
+                            <button
+                              type="button"
+                              onClick={() => addBuildingDepartment(floor)}
+                              className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-teal-200 bg-teal-50 px-2.5 text-[11px] font-bold text-[#0F766E] hover:bg-teal-100"
+                            >
+                              <Plus className="h-3.5 w-3.5" />
+                              เพิ่มห้อง/แผนก
+                            </button>
+                          </div>
+                          {floorDepartments.length === 0 ? (
+                            <p className="py-2 text-center text-[11px] text-slate-400">
+                              ยังไม่มีห้อง/แผนกในชั้นนี้
+                            </p>
+                          ) : (
+                            <div className="space-y-2">
+                              {floorDepartments.map(({ department, index }) => (
+                                <div
+                                  key={department.id ?? `new-${index}`}
+                                  className="rounded-lg border border-slate-200 bg-slate-50/70 p-2.5"
+                                >
+                                  <div className="mb-2 flex items-end gap-2">
+                                    <div className="min-w-0 flex-1">
+                                      <label className="mb-1 block text-[11px] font-bold text-slate-600">
+                                        ชื่อห้อง / แผนก *
+                                      </label>
+                                      <input
+                                        type="text"
+                                        required
+                                        value={department.name}
+                                        onChange={(e) =>
+                                          updateBuildingDepartment(index, {
+                                            name: e.target.value,
+                                          })
+                                        }
+                                        placeholder="เช่น ห้องตรวจผู้ป่วยนอก"
+                                        className="min-h-[36px] w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs focus:border-[#0F766E] focus:outline-none"
+                                      />
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        removeBuildingDepartment(index)
+                                      }
+                                      aria-label={`ลบ ${department.name || "ห้อง/แผนก"}`}
+                                      className="mb-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                                    >
+                                      <X className="h-4 w-4" />
+                                    </button>
+                                  </div>
+
+                                  <OperatingScheduleFields
+                                    schedule={department.schedule}
+                                    onChange={(schedule) =>
+                                      updateBuildingDepartment(index, {
+                                        schedule,
+                                      })
+                                    }
+                                  />
+
+                                  <div className="mt-2 grid grid-cols-2 gap-2">
+                                    <div>
+                                      <label className="mb-1 block text-[11px] font-bold text-slate-600">
+                                        เบอร์ติดต่อ
+                                      </label>
+                                      <input
+                                        type="text"
+                                        value={department.phone}
+                                        onChange={(e) =>
+                                          updateBuildingDepartment(index, {
+                                            phone: e.target.value,
+                                          })
+                                        }
+                                        placeholder="042-176-000"
+                                        className="min-h-[36px] w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs focus:border-[#0F766E] focus:outline-none"
+                                      />
+                                    </div>
+                                    <div>
+                                      <label className="mb-1 block text-[11px] font-bold text-slate-600">
+                                        หมวดหมู่
+                                      </label>
+                                      <select
+                                        value={department.category_id ?? ""}
+                                        onChange={(e) =>
+                                          updateBuildingDepartment(index, {
+                                            category_id: e.target.value
+                                              ? Number(e.target.value)
+                                              : null,
+                                          })
+                                        }
+                                        className="min-h-[36px] w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs focus:border-[#0F766E] focus:outline-none"
+                                      >
+                                        <option value="">
+                                          -- ไม่ระบุหมวดหมู่ --
+                                        </option>
+                                        {categories.map((category) => (
+                                          <option
+                                            key={category.id}
+                                            value={category.id}
+                                          >
+                                            {category.name}
+                                          </option>
+                                        ))}
+                                      </select>
+                                    </div>
+                                    <div className="col-span-2">
+                                      <label className="mb-1 block text-[11px] font-bold text-slate-600">
+                                        คำค้นหาเพิ่มเติม
+                                      </label>
+                                      <input
+                                        type="text"
+                                        value={department.keywords}
+                                        onChange={(e) =>
+                                          updateBuildingDepartment(index, {
+                                            keywords: e.target.value,
+                                          })
+                                        }
+                                        placeholder="เช่น OPD, ผู้ป่วยนอก"
+                                        className="min-h-[36px] w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs focus:border-[#0F766E] focus:outline-none"
+                                      />
+                                    </div>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="rounded-lg border border-dashed border-teal-200 bg-teal-50/50 px-4 py-4 text-center">
+                    <p className="text-xs font-bold text-[#0F766E]">
+                      กรุณาเลือกจำนวนชั้นของอาคารก่อน
+                    </p>
+                    <p className="mt-1 text-[11px] text-slate-500">
+                      จากนั้นจะเพิ่มห้อง/แผนกและหมวดหมู่แยกตามชั้นได้
+                    </p>
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <div className="mb-1.5 flex items-end justify-between gap-2">
+                  <label className="block text-xs font-bold text-slate-700">
+                    คำแนะนำเพิ่มเติมรายชั้น
+                  </label>
+                  {parseFloorCount(buildingModal.floor_range) > 0 && (
+                    <span className="text-[11px] text-slate-400">
+                      กรอกแผนกหรือจุดสังเกตของแต่ละชั้น
+                    </span>
+                  )}
+                </div>
+                {parseFloorCount(buildingModal.floor_range) > 0 ? (
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3">
+                    <div className="mb-2 flex items-center justify-between">
+                      <div>
+                        <p className="text-xs font-bold text-slate-700">
+                          ข้อมูลรายชั้น
+                        </p>
+                        <p className="mt-0.5 text-[11px] text-slate-400">
+                          {parseFloorCount(buildingModal.floor_range)} ชั้น
+                        </p>
+                      </div>
+                    </div>
+                    <div className="max-h-64 overflow-y-auto pr-1 grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2">
+                      {parseFloorGuide(
+                        buildingModal.indoor_guide,
+                        parseFloorCount(buildingModal.floor_range)
+                      ).map((floorDetail, index) => {
+                        const floorNumber = index + 1;
+                        return (
+                          <div
+                            key={floorNumber}
+                            className="rounded-lg border border-slate-200 bg-white px-2.5 py-2"
+                          >
+                            <label className="mb-1 block text-[11px] font-bold text-[#0F766E]">
+                              ชั้น {floorNumber}
+                            </label>
+                            <input
+                              type="text"
+                              value={floorDetail}
+                              onChange={(e) => {
+                                const values = parseFloorGuide(
+                                  buildingModal.indoor_guide,
+                                  parseFloorCount(buildingModal.floor_range)
+                                );
+                                values[index] = e.target.value;
+                                setBuildingModal({
+                                  ...buildingModal,
+                                  indoor_guide: buildFloorGuide(values),
+                                });
+                              }}
+                              placeholder={`เช่น แผนกหลัก / หอผู้ป่วย`}
+                              className="w-full min-h-[36px] px-2.5 rounded-md border border-slate-200 bg-white text-xs focus:outline-none focus:border-[#0F766E]"
+                            />
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="rounded-xl border border-dashed border-teal-200 bg-teal-50/50 px-4 py-5 text-center">
+                    <p className="text-xs font-bold text-[#0F766E]">
+                      กรุณาเลือกจำนวนชั้นของอาคารก่อน
+                    </p>
+                    <p className="mt-1 text-[11px] text-slate-500">
+                      จากนั้นระบบจะสร้างช่องกรอกข้อมูลแยกตามชั้นให้อัตโนมัติ
+                    </p>
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  คำค้นหาเพิ่มเติม (คั่นด้วยจุลภาค)
+                </label>
+                <input
+                  type="text"
+                  value={buildingModal.keywords}
+                  onChange={(e) =>
+                    setBuildingModal({
+                      ...buildingModal,
+                      keywords: e.target.value,
+                    })
+                  }
+                  placeholder="เช่น MICU, Stroke, หอผู้ป่วยใน"
+                  className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 focus:outline-none focus:border-[#0F766E]"
+                />
               </div>
 
               <div className="grid grid-cols-2 gap-2.5">
@@ -1956,42 +2783,6 @@ export default function AdminBuildingsWorkspacePage() {
                     ))}
                   </select>
                 </div>
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">
-                  คำค้นหาเพิ่มเติม (คั่นด้วยจุลภาค)
-                </label>
-                <input
-                  type="text"
-                  value={buildingModal.keywords}
-                  onChange={(e) =>
-                    setBuildingModal({
-                      ...buildingModal,
-                      keywords: e.target.value,
-                    })
-                  }
-                  placeholder="เช่น MICU, Stroke, หอผู้ป่วยใน"
-                  className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 focus:outline-none focus:border-[#0F766E]"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">
-                  คำแนะนำภายในอาคาร
-                </label>
-                <textarea
-                  rows={3}
-                  value={buildingModal.indoor_guide}
-                  onChange={(e) =>
-                    setBuildingModal({
-                      ...buildingModal,
-                      indoor_guide: e.target.value,
-                    })
-                  }
-                  placeholder="รายละเอียดทางเข้า ลิฟต์ หรือจุดสังเกตภายในตึก"
-                  className="w-full p-3 rounded-xl border border-slate-200 focus:outline-none focus:border-[#0F766E]"
-                />
               </div>
 
               <div className="grid grid-cols-2 gap-2.5">
@@ -2190,14 +2981,134 @@ export default function AdminBuildingsWorkspacePage() {
         </div>
       )}
 
+      {/* ==================== MODAL: VIEW FLOOR DETAILS ==================== */}
+      {viewingFloor && selectedBuilding && (
+        <div className="fixed inset-0 z-[850] flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs">
+          <div className="flex max-h-[85dvh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-100 px-5 py-4">
+              <div>
+                <p className="text-xs font-semibold text-slate-500">
+                  {selectedBuilding.name}
+                </p>
+                <h3 className="mt-0.5 font-heading text-base font-bold text-[#0F172A]">
+                  ข้อมูล{viewingFloor}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setViewingFloor(null)}
+                aria-label="ปิดข้อมูลชั้น"
+                className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3 overflow-y-auto p-5">
+              {(floorSections.find(
+                (section) => section.floor === viewingFloor
+              )?.items ?? []).length === 0 ? (
+                <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50 px-4 py-8 text-center">
+                  <p className="text-sm font-semibold text-slate-600">
+                    ยังไม่มีข้อมูลห้อง/แผนกใน{viewingFloor}
+                  </p>
+                </div>
+              ) : (
+                (
+                  floorSections.find(
+                    (section) => section.floor === viewingFloor
+                  )?.items ?? []
+                ).map((dept) => (
+                  <article
+                    key={dept.id}
+                    className="rounded-xl border border-slate-200 bg-slate-50/70 p-4"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h4 className="font-heading text-sm font-bold text-[#0F172A]">
+                            {dept.name}
+                          </h4>
+                          <span className="rounded-full border border-teal-100 bg-teal-50 px-2 py-0.5 text-[10px] font-semibold text-[#0F766E]">
+                            {dept.category_id
+                              ? categoryById.get(dept.category_id)?.name ||
+                                "ไม่ระบุหมวดหมู่"
+                              : "ไม่ระบุหมวดหมู่"}
+                          </span>
+                        </div>
+
+                        <div className="mt-3 grid gap-2 text-xs text-slate-600 sm:grid-cols-2">
+                          <p>
+                            <span className="font-semibold text-slate-700">
+                              วันและเวลาบริการ:{" "}
+                            </span>
+                            {dept.operating_hours || "ไม่ระบุ"}
+                          </p>
+                          <p>
+                            <span className="font-semibold text-slate-700">
+                              เบอร์ติดต่อ:{" "}
+                            </span>
+                            {dept.phone || "ไม่ระบุ"}
+                          </p>
+                        </div>
+                        {dept.keywords && (
+                          <p className="mt-2 text-xs text-slate-600">
+                            <span className="font-semibold text-slate-700">
+                              คำค้นหา:{" "}
+                            </span>
+                            {dept.keywords}
+                          </p>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setViewingFloor(null);
+                          setDeptModal({
+                            id: dept.id,
+                            node_id: dept.node_id,
+                            category_id: dept.category_id ?? null,
+                            name: dept.name,
+                            floor: dept.floor || viewingFloor,
+                            schedule: parseOperatingSchedule(
+                              dept.operating_hours || ""
+                            ),
+                            phone: dept.phone || "",
+                            keywords: dept.keywords || "",
+                          });
+                        }}
+                        className="inline-flex min-h-[34px] shrink-0 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-bold text-slate-600 hover:border-teal-200 hover:text-[#0F766E]"
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                        แก้ไข
+                      </button>
+                    </div>
+                  </article>
+                ))
+              )}
+            </div>
+
+            <div className="flex justify-end border-t border-slate-100 bg-white px-5 py-3.5">
+              <button
+                type="button"
+                onClick={() => setViewingFloor(null)}
+                className="min-h-[40px] rounded-xl border border-slate-200 px-4 text-xs font-bold text-slate-600 hover:bg-slate-50"
+              >
+                ปิด
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* ==================== MODAL: EDIT DEPARTMENT DETAILS ==================== */}
       {deptModal && (
         <div className="fixed inset-0 z-[800] bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
           <form
             onSubmit={handleSaveDepartment}
-            className="w-full max-w-md rounded-2xl bg-white shadow-2xl border border-slate-200 overflow-hidden"
+            className="w-full max-w-lg max-h-[92dvh] overflow-y-auto rounded-2xl bg-white shadow-2xl border border-slate-200"
           >
-            <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+            <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between sticky top-0 bg-white z-10">
               <h3 className="font-heading text-base font-bold text-[#0F172A]">
                 {deptModal.id ? "แก้ไขรายละเอียดห้อง/แผนก" : "เพิ่มห้อง/แผนก"}
               </h3>
@@ -2216,15 +3127,27 @@ export default function AdminBuildingsWorkspacePage() {
                   <label className="block text-xs font-bold text-slate-700 mb-1">
                     ชั้น
                   </label>
-                  <input
-                    type="text"
-                    value={deptModal.floor}
+                  <select
+                    value={normalizeFloorName(deptModal.floor)}
                     onChange={(e) =>
                       setDeptModal({ ...deptModal, floor: e.target.value })
                     }
-                    placeholder="ชั้น 1"
                     className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 focus:outline-none focus:border-[#0F766E]"
-                  />
+                  >
+                    {Array.from(
+                      new Set([
+                        normalizeFloorName(deptModal.floor),
+                        ...getBuildingFloorOptions(
+                          nodes.find((node) => node.id === deptModal.node_id)
+                            ?.floor_range || ""
+                        ),
+                      ])
+                    ).map((floor) => (
+                      <option key={floor} value={floor}>
+                        {floor}
+                      </option>
+                    ))}
+                  </select>
                 </div>
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1">
@@ -2243,38 +3166,50 @@ export default function AdminBuildingsWorkspacePage() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">
-                    เวลาทำการ
-                  </label>
-                  <input
-                    type="text"
-                    value={deptModal.operating_hours}
-                    onChange={(e) =>
-                      setDeptModal({
-                        ...deptModal,
-                        operating_hours: e.target.value,
-                      })
-                    }
-                    placeholder="จ.-ศ. 08:30 - 16:30 น."
-                    className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 focus:outline-none focus:border-[#0F766E]"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">
-                    เบอร์ติดต่อ
-                  </label>
-                  <input
-                    type="text"
-                    value={deptModal.phone}
-                    onChange={(e) =>
-                      setDeptModal({ ...deptModal, phone: e.target.value })
-                    }
-                    placeholder="042-176-000"
-                    className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 focus:outline-none focus:border-[#0F766E]"
-                  />
-                </div>
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  หมวดหมู่
+                </label>
+                <select
+                  value={deptModal.category_id ?? ""}
+                  onChange={(e) =>
+                    setDeptModal({
+                      ...deptModal,
+                      category_id: e.target.value
+                        ? Number(e.target.value)
+                        : null,
+                    })
+                  }
+                  className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 bg-white focus:outline-none focus:border-[#0F766E]"
+                >
+                  <option value="">-- ไม่ระบุหมวดหมู่ --</option>
+                  {categories.map((category) => (
+                    <option key={category.id} value={category.id}>
+                      {category.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <OperatingScheduleFields
+                schedule={deptModal.schedule}
+                onChange={(schedule) =>
+                  setDeptModal({ ...deptModal, schedule })
+                }
+              />
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  เบอร์ติดต่อ
+                </label>
+                <input
+                  type="text"
+                  value={deptModal.phone}
+                  onChange={(e) =>
+                    setDeptModal({ ...deptModal, phone: e.target.value })
+                  }
+                  placeholder="042-176-000"
+                  className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 focus:outline-none focus:border-[#0F766E]"
+                />
               </div>
 
               <div>
@@ -2293,7 +3228,7 @@ export default function AdminBuildingsWorkspacePage() {
               </div>
             </div>
 
-            <div className="px-5 py-3.5 border-t border-slate-100 flex justify-end gap-2">
+            <div className="px-5 py-3.5 border-t border-slate-100 flex justify-end gap-2 sticky bottom-0 bg-white">
               <button
                 type="button"
                 onClick={handleCloseDeptModal}

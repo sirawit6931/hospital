@@ -112,6 +112,7 @@ export interface CustomMapElement {
   id: string;
   kind: CustomMapElementKind;
   name: string;
+  is_base?: boolean;
   center_lat: number;
   center_lng: number;
   width_m?: number;
@@ -249,7 +250,7 @@ export interface SakonHospital3DDataset {
   };
 }
 
-function pointInRing(lon: number, lat: number, ring: number[][]): boolean {
+export function pointInRing(lon: number, lat: number, ring: number[][]): boolean {
   let inside = false;
   for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
     const xi = ring[i][0];
@@ -584,20 +585,27 @@ export function apply3DOverrides(
   }
 
   // Merge custom campus elements (parking, greens, water, walkways, 3D trees, freeform labels)
+  const replacementIds = (kind: CustomMapElementKind) =>
+    new Set(customElements.filter((el) => el.kind === kind).map((el) => el.id));
+  const parkingReplacementIds = replacementIds("parking");
+  const greenReplacementIds = replacementIds("green");
+  const waterReplacementIds = replacementIds("water");
+  const walkwayReplacementIds = replacementIds("walkway");
+  const treeReplacementIds = replacementIds("tree");
   const parkingFeatures = dataset.parking.features.filter(
-    (f) => !hiddenIds.has(f.properties.id)
+    (f) => !hiddenIds.has(f.properties.id) && !parkingReplacementIds.has(f.properties.id)
   );
   const greenFeatures = dataset.greens.features.filter(
-    (f) => !hiddenIds.has(f.properties.id)
+    (f) => !hiddenIds.has(f.properties.id) && !greenReplacementIds.has(f.properties.id)
   );
   const waterFeatures = dataset.water.features.filter(
-    (f) => !hiddenIds.has(f.properties.id)
+    (f) => !hiddenIds.has(f.properties.id) && !waterReplacementIds.has(f.properties.id)
   );
   const walkwayFeatures = dataset.walkways.features.filter(
-    (f) => !hiddenIds.has(f.properties.id)
+    (f) => !hiddenIds.has(f.properties.id) && !walkwayReplacementIds.has(f.properties.id)
   );
   const treeFeatures = (dataset.trees?.features || []).filter(
-    (f) => !hiddenIds.has(f.properties.id)
+    (f) => !hiddenIds.has(f.properties.id) && !treeReplacementIds.has(f.properties.id)
   );
   const entranceFeatures = dataset.entrances.features.filter(
     (f) => !hiddenIds.has(f.properties.id)
@@ -711,7 +719,9 @@ export function apply3DOverrides(
         geometry: {
           type: "Polygon",
           coordinates: [
-            createCircleRing(el.center_lat, el.center_lng, el.radius_m ?? 3.5),
+            hasRing
+              ? closePolygonRing(el.polygon_ring!)
+              : createCircleRing(el.center_lat, el.center_lng, el.radius_m ?? 3.5),
           ],
         },
       });

@@ -35,6 +35,17 @@ type ClosedEdgeNotice struct {
 	ClosureReason string `json:"closure_reason"`
 }
 
+type RouteNodeSummary struct {
+	ID             uint    `json:"id"`
+	Name           string  `json:"name"`
+	Lat            float64 `json:"lat"`
+	Lng            float64 `json:"lng"`
+	IsBuilding     bool    `json:"is_building"`
+	NodeType       string  `json:"node_type"`
+	Floor          string  `json:"floor"`
+	BuildingNodeID *uint   `json:"building_node_id"`
+}
+
 func makeUndirectedEdgeKey(a, b uint) [2]uint {
 	if a < b {
 		return [2]uint{a, b}
@@ -174,7 +185,7 @@ func GetRoute(c *gin.Context) {
 		var nearestResult *gorm.DB
 		if len(connectedNodeIDs) > 0 {
 			nearestResult = config.DB.Raw(`
-				SELECT id, version_id, name, is_building, keywords, indoor_guide, image_url, lat, lng, created_at
+				SELECT id, version_id, name, is_building, node_type, floor, building_node_id, keywords, indoor_guide, image_url, lat, lng, created_at
 				FROM map_nodes
 				WHERE version_id = ? AND id IN ?
 				ORDER BY geom <-> ST_SetSRID(ST_MakePoint(?, ?), 4326)
@@ -182,7 +193,7 @@ func GetRoute(c *gin.Context) {
 			`, versionID, connectedNodeIDs, lng, lat).Scan(&startNode)
 		} else {
 			nearestResult = config.DB.Raw(`
-				SELECT id, version_id, name, is_building, keywords, indoor_guide, image_url, lat, lng, created_at
+				SELECT id, version_id, name, is_building, node_type, floor, building_node_id, keywords, indoor_guide, image_url, lat, lng, created_at
 				FROM map_nodes
 				WHERE version_id = ?
 				ORDER BY geom <-> ST_SetSRID(ST_MakePoint(?, ?), 4326)
@@ -267,7 +278,7 @@ func GetRoute(c *gin.Context) {
 
 	// 6. Fetch node coordinates for all nodes in the path.
 	var pathNodes []models.MapNode
-	if err := config.DB.Where("id IN ?", nodeIDs).Find(&pathNodes).Error; err != nil {
+	if err := config.DB.Where("version_id = ? AND id IN ?", versionID, nodeIDs).Find(&pathNodes).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"error": "Failed to resolve route node coordinates",
 		})
@@ -280,12 +291,23 @@ func GetRoute(c *gin.Context) {
 	}
 
 	pathCoords := make([][2]float64, 0, len(nodeIDs))
+	routeNodes := make([]RouteNodeSummary, 0, len(nodeIDs))
 	for _, id := range nodeIDs {
 		node, ok := nodeLookup[id]
 		if !ok {
 			continue
 		}
 		pathCoords = append(pathCoords, [2]float64{node.Lat, node.Lng})
+		routeNodes = append(routeNodes, RouteNodeSummary{
+			ID:             node.ID,
+			Name:           node.Name,
+			Lat:            node.Lat,
+			Lng:            node.Lng,
+			IsBuilding:     node.IsBuilding,
+			NodeType:       node.NodeType,
+			Floor:          node.Floor,
+			BuildingNodeID: node.BuildingNodeID,
+		})
 	}
 
 	roundedDistance := math.Round(totalDistance*100) / 100
@@ -293,6 +315,7 @@ func GetRoute(c *gin.Context) {
 
 	c.JSON(http.StatusOK, gin.H{
 		"path":                   pathCoords,
+		"route_nodes":            routeNodes,
 		"total_distance_m":       roundedDistance,
 		"estimated_walk_min":     estimatedWalkMin,
 		"target_building":        targetNode,

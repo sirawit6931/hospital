@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -27,6 +27,7 @@ export default function AdminLoginPage() {
   const [showPassword, setShowPassword] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const passwordInputRef = useRef<HTMLInputElement>(null);
 
   // If already logged in via valid HttpOnly cookie, skip login screen cleanly
   useEffect(() => {
@@ -79,6 +80,20 @@ export default function AdminLoginPage() {
     }
   };
 
+  const handleUsernameKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      passwordInputRef.current?.focus();
+    }
+  };
+
+  const handlePasswordKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "Enter" && !isSubmitting) {
+      e.preventDefault();
+      e.currentTarget.form?.requestSubmit();
+    }
+  };
+
   if (checkingSession) {
     return (
       <div className="min-h-dvh bg-[#F8FAFC] flex items-center justify-center">
@@ -128,7 +143,10 @@ export default function AdminLoginPage() {
             </div>
           )}
 
-          <form onSubmit={handleSubmit} className="space-y-4">
+          <form
+            onSubmit={handleSubmit}
+            className="space-y-4"
+          >
             <div className="space-y-1.5">
               <label
                 htmlFor="admin-username"
@@ -144,6 +162,7 @@ export default function AdminLoginPage() {
                   autoComplete="username"
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
+                  onKeyDown={handleUsernameKeyDown}
                   placeholder="กรอกชื่อผู้ใช้งาน"
                   className="w-full min-h-[48px] pl-11 pr-4 rounded-xl bg-slate-50 border border-slate-200 text-sm text-[#0F172A] focus:bg-white focus:outline-none focus:border-[#0F766E] focus:ring-2 focus:ring-teal-600/15"
                 />
@@ -161,10 +180,12 @@ export default function AdminLoginPage() {
                 <Lock className="w-5 h-5 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
                   id="admin-password"
+                  ref={passwordInputRef}
                   type={showPassword ? "text" : "password"}
                   autoComplete="current-password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
+                  onKeyDown={handlePasswordKeyDown}
                   placeholder="กรอกรหัสผ่าน"
                   className="w-full min-h-[48px] pl-11 pr-12 rounded-xl bg-slate-50 border border-slate-200 text-sm text-[#0F172A] focus:bg-white focus:outline-none focus:border-[#0F766E] focus:ring-2 focus:ring-teal-600/15"
                 />

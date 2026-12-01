@@ -143,7 +143,14 @@ func DeleteCategory(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "ไม่พบหมวดหมู่ที่ต้องการลบ"})
 		return
 	}
-	_ = config.DB.Model(&models.MapNode{}).Where("category_id = ?", id).Update("category_id", nil).Error
+	if err := config.DB.Model(&models.MapNode{}).Where("category_id = ?", id).Update("category_id", nil).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถนำหมวดหมู่ออกจากอาคารได้"})
+		return
+	}
+	if err := config.DB.Model(&models.Department{}).Where("category_id = ?", id).Update("category_id", nil).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถนำหมวดหมู่ออกจากห้อง/แผนกได้"})
+		return
+	}
 	res := config.DB.Delete(&models.Category{}, id)
 	if res.Error != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถลบหมวดหมู่ได้"})
@@ -167,6 +174,8 @@ func DeleteCategory(c *gin.Context) {
 
 type departmentRequest struct {
 	NodeID         uint   `json:"node_id" binding:"required"`
+	CategoryID     *uint  `json:"category_id"`
+	ClearCategory  bool   `json:"clear_category"`
 	Name           string `json:"name" binding:"required"`
 	Floor          string `json:"floor"`
 	OperatingHours string `json:"operating_hours"`
@@ -204,6 +213,7 @@ func CreateDepartment(c *gin.Context) {
 
 	item := models.Department{
 		NodeID:         req.NodeID,
+		CategoryID:     req.CategoryID,
 		Name:           strings.TrimSpace(req.Name),
 		Floor:          strings.TrimSpace(req.Floor),
 		OperatingHours: strings.TrimSpace(req.OperatingHours),
@@ -254,6 +264,11 @@ func UpdateDepartment(c *gin.Context) {
 	beforeSnap := item
 
 	item.NodeID = req.NodeID
+	if req.ClearCategory {
+		item.CategoryID = nil
+	} else if req.CategoryID != nil {
+		item.CategoryID = req.CategoryID
+	}
 	item.Name = strings.TrimSpace(req.Name)
 	item.Floor = strings.TrimSpace(req.Floor)
 	item.OperatingHours = strings.TrimSpace(req.OperatingHours)

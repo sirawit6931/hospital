@@ -104,24 +104,27 @@ func (MapVersion) TableName() string {
 
 // MapNode represents a building or navigation waypoint in the `map_nodes` table.
 type MapNode struct {
-	ID            uint         `gorm:"primaryKey;column:id" json:"id"`
-	VersionID     uint         `gorm:"column:version_id;not null;default:1;index" json:"version_id"`
-	Name          string       `gorm:"column:name;type:varchar(255)" json:"name"`
-	IsBuilding    bool         `gorm:"column:is_building;default:false" json:"is_building"`
-	BuildingCode  string       `gorm:"column:building_code;type:varchar(50);not null;default:''" json:"building_code"`
-	BadgeLabel    string       `gorm:"column:badge_label;type:varchar(50);not null;default:''" json:"badge_label"`
-	FloorRange    string       `gorm:"column:floor_range;type:varchar(50);not null;default:''" json:"floor_range"`
-	ServiceStatus string       `gorm:"column:service_status;type:varchar(40);not null;default:'open'" json:"service_status"`
-	CategoryID    *uint        `gorm:"column:category_id;index" json:"category_id"`
-	Keywords      string       `gorm:"column:keywords;type:text" json:"keywords"`
-	IndoorGuide   string       `gorm:"column:indoor_guide;type:text" json:"indoor_guide"`
-	ImageURL      string       `gorm:"column:image_url;type:text" json:"image_url"`
-	ImageURLs     JSONB        `gorm:"column:image_urls;type:jsonb;not null;default:'[]'" json:"image_urls"`
-	Lat           float64      `gorm:"column:lat;type:double precision;not null" json:"lat"`
-	Lng           float64      `gorm:"column:lng;type:double precision;not null" json:"lng"`
-	Geom          string       `gorm:"column:geom;type:geometry(Point,4326);->" json:"-"`
-	CreatedAt     time.Time    `gorm:"column:created_at;autoCreateTime" json:"created_at"`
-	Departments   []Department `gorm:"foreignKey:NodeID;references:ID" json:"departments,omitempty"`
+	ID             uint         `gorm:"primaryKey;column:id" json:"id"`
+	VersionID      uint         `gorm:"column:version_id;not null;default:1;index" json:"version_id"`
+	Name           string       `gorm:"column:name;type:varchar(255)" json:"name"`
+	IsBuilding     bool         `gorm:"column:is_building;default:false" json:"is_building"`
+	NodeType       string       `gorm:"column:node_type;type:varchar(40);not null;default:'junction'" json:"node_type"`
+	Floor          string       `gorm:"column:floor;type:varchar(40);not null;default:''" json:"floor"`
+	BuildingNodeID *uint        `gorm:"column:building_node_id;index" json:"building_node_id"`
+	BuildingCode   string       `gorm:"column:building_code;type:varchar(50);not null;default:''" json:"building_code"`
+	BadgeLabel     string       `gorm:"column:badge_label;type:varchar(50);not null;default:''" json:"badge_label"`
+	FloorRange     string       `gorm:"column:floor_range;type:varchar(50);not null;default:''" json:"floor_range"`
+	ServiceStatus  string       `gorm:"column:service_status;type:varchar(40);not null;default:'open'" json:"service_status"`
+	CategoryID     *uint        `gorm:"column:category_id;index" json:"category_id"`
+	Keywords       string       `gorm:"column:keywords;type:text" json:"keywords"`
+	IndoorGuide    string       `gorm:"column:indoor_guide;type:text" json:"indoor_guide"`
+	ImageURL       string       `gorm:"column:image_url;type:text" json:"image_url"`
+	ImageURLs      JSONB        `gorm:"column:image_urls;type:jsonb;not null;default:'[]'" json:"image_urls"`
+	Lat            float64      `gorm:"column:lat;type:double precision;not null" json:"lat"`
+	Lng            float64      `gorm:"column:lng;type:double precision;not null" json:"lng"`
+	Geom           string       `gorm:"column:geom;type:geometry(Point,4326);->" json:"-"`
+	CreatedAt      time.Time    `gorm:"column:created_at;autoCreateTime" json:"created_at"`
+	Departments    []Department `gorm:"foreignKey:NodeID;references:ID" json:"departments,omitempty"`
 }
 
 func (MapNode) TableName() string {
@@ -183,6 +186,7 @@ func (Category) TableName() string {
 type Department struct {
 	ID             uint      `gorm:"primaryKey;column:id" json:"id"`
 	NodeID         uint      `gorm:"column:node_id;not null;index" json:"node_id"`
+	CategoryID     *uint     `gorm:"column:category_id;index" json:"category_id"`
 	Name           string    `gorm:"column:name;type:varchar(255);not null" json:"name"`
 	Floor          string    `gorm:"column:floor;type:varchar(100);default:''" json:"floor"`
 	OperatingHours string    `gorm:"column:operating_hours;type:varchar(255);default:''" json:"operating_hours"`

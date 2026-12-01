@@ -3,6 +3,7 @@ import axios from "axios";
 export interface Department {
   id: number;
   node_id: number;
+  category_id?: number | null;
   name: string;
   floor: string;
   operating_hours: string;
@@ -60,6 +61,9 @@ export interface MapNode {
   version_id?: number;
   name: string;
   is_building: boolean;
+  node_type?: string;
+  floor?: string;
+  building_node_id?: number | null;
   building_code?: string;
   badge_label?: string;
   floor_range?: string;
@@ -156,8 +160,20 @@ export interface ClosedEdgeNotice {
   closure_reason: string;
 }
 
+export interface RouteNodeSummary {
+  id: number;
+  name: string;
+  lat: number;
+  lng: number;
+  is_building: boolean;
+  node_type: string;
+  floor: string;
+  building_node_id: number | null;
+}
+
 export interface RouteResponse {
   path: [number, number][];
+  route_nodes?: RouteNodeSummary[];
   total_distance_m: number;
   estimated_walk_min: number;
   target_building: MapNode;

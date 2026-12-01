@@ -2,13 +2,22 @@ package handlers
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
+
+	"hospital-nav-backend/config"
+	"hospital-nav-backend/models"
 )
 
 const map3DOverridesFile = "uploads/custom_3d_overrides.json"
@@ -87,6 +96,167 @@ func defaultMap3DPayload() Map3DOverridesPayload {
 		CustomElements:   []CustomMapElement{},
 		HiddenElementIDs: []string{},
 	}
+}
+
+type map3DNodeSync struct {
+	NodeID uint
+	Name   string
+	Lat    float64
+	Lng    float64
+}
+
+type map3DNodeCreate struct {
+	OverrideID      string
+	CustomPartIndex int
+	IsCustomPart    bool
+	Name            string
+	Lat             float64
+	Lng             float64
+}
+
+func hasLinkedNodeID(nodeID *uint) bool {
+	return nodeID != nil && *nodeID > 0
+}
+
+func validateMap3DCoordinates(lat, lng float64) error {
+	if math.IsNaN(lat) || math.IsInf(lat, 0) || lat < -90 || lat > 90 ||
+		math.IsNaN(lng) || math.IsInf(lng, 0) || lng < -180 || lng > 180 {
+		return fmt.Errorf("พิกัดอาคาร 3D ไม่ถูกต้อง")
+	}
+	return nil
+}
+
+func collectMap3DNodeSync(payload Map3DOverridesPayload) ([]map3DNodeSync, error) {
+	updatesByNodeID := make(map[uint]map3DNodeSync)
+	addUpdate := func(nodeID *uint, name string, lat, lng float64) error {
+		if nodeID == nil || *nodeID == 0 {
+			return nil
+		}
+		if err := validateMap3DCoordinates(lat, lng); err != nil {
+			return fmt.Errorf("พิกัดอาคาร 3D ที่เชื่อมกับจุด #%d ไม่ถูกต้อง", *nodeID)
+		}
+		if _, exists := updatesByNodeID[*nodeID]; exists {
+			return nil
+		}
+		updatesByNodeID[*nodeID] = map3DNodeSync{
+			NodeID: *nodeID,
+			Name:   strings.TrimSpace(name),
+			Lat:    lat,
+			Lng:    lng,
+		}
+		return nil
+	}
+
+	overrideIDs := make([]string, 0, len(payload.Overrides))
+	for id := range payload.Overrides {
+		overrideIDs = append(overrideIDs, id)
+	}
+	sort.Strings(overrideIDs)
+	for _, id := range overrideIDs {
+		override := payload.Overrides[id]
+		if override.Hidden {
+			continue
+		}
+		if err := addUpdate(override.LinkedNodeID, override.Name, override.CenterLat, override.CenterLng); err != nil {
+			return nil, err
+		}
+	}
+	for _, part := range payload.CustomParts {
+		// Wings share a building node but should not move its database anchor.
+		if part.IsWing {
+			continue
+		}
+		if err := addUpdate(part.LinkedNodeID, part.Name, part.CenterLat, part.CenterLng); err != nil {
+			return nil, err
+		}
+	}
+
+	updates := make([]map3DNodeSync, 0, len(updatesByNodeID))
+	for _, update := range updatesByNodeID {
+		updates = append(updates, update)
+	}
+	sort.Slice(updates, func(i, j int) bool {
+		return updates[i].NodeID < updates[j].NodeID
+	})
+	return updates, nil
+}
+
+func collectMap3DNodeCreates(payload Map3DOverridesPayload) ([]map3DNodeCreate, error) {
+	creates := make([]map3DNodeCreate, 0)
+	addCreate := func(create map3DNodeCreate) error {
+		if err := validateMap3DCoordinates(create.Lat, create.Lng); err != nil {
+			return err
+		}
+		create.Name = strings.TrimSpace(create.Name)
+		if create.Name == "" {
+			create.Name = "อาคารใหม่"
+		}
+		creates = append(creates, create)
+		return nil
+	}
+
+	overrideIDs := make([]string, 0, len(payload.Overrides))
+	for id := range payload.Overrides {
+		overrideIDs = append(overrideIDs, id)
+	}
+	sort.Strings(overrideIDs)
+	for _, id := range overrideIDs {
+		override := payload.Overrides[id]
+		if override.Hidden || hasLinkedNodeID(override.LinkedNodeID) {
+			continue
+		}
+		name := override.Name
+		if strings.TrimSpace(name) == "" {
+			name = fmt.Sprintf("อาคาร %s", id)
+		}
+		if err := addCreate(map3DNodeCreate{
+			OverrideID: id,
+			Name:       name,
+			Lat:        override.CenterLat,
+			Lng:        override.CenterLng,
+		}); err != nil {
+			return nil, err
+		}
+	}
+	for index, part := range payload.CustomParts {
+		if part.IsWing || hasLinkedNodeID(part.LinkedNodeID) {
+			continue
+		}
+		if err := addCreate(map3DNodeCreate{
+			CustomPartIndex: index,
+			IsCustomPart:    true,
+			Name:            part.Name,
+			Lat:             part.CenterLat,
+			Lng:             part.CenterLng,
+		}); err != nil {
+			return nil, err
+		}
+	}
+	return creates, nil
+}
+
+func createMapNodeFrom3D(tx *gorm.DB, versionID uint, building map3DNodeCreate) (models.MapNode, error) {
+	var created models.MapNode
+	err := tx.Raw(`
+		INSERT INTO map_nodes (
+			version_id, name, is_building, node_type, floor, building_node_id, building_code, badge_label, floor_range,
+			service_status, category_id, keywords, indoor_guide, image_url, image_urls,
+			lat, lng, geom
+		)
+		VALUES (?, ?, TRUE, 'building', '', NULL, '', '', '', 'open', NULL, '', '', '', '[]'::jsonb, ?, ?,
+			ST_SetSRID(ST_MakePoint(?, ?), 4326))
+		RETURNING id, version_id, name, is_building, node_type, floor, building_node_id, building_code, badge_label,
+			floor_range, service_status, category_id, keywords, indoor_guide,
+			image_url, image_urls, lat, lng, created_at
+	`,
+		versionID,
+		building.Name,
+		building.Lat,
+		building.Lng,
+		building.Lng,
+		building.Lat,
+	).Scan(&created).Error
+	return created, err
 }
 
 func map3DVersionFilePath(versionID uint) string {
@@ -248,18 +418,183 @@ func SaveMap3DOverrides(c *gin.Context) {
 		payload.HiddenElementIDs = []string{}
 	}
 
+	nodeUpdates, err := collectMap3DNodeSync(payload)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	nodeCreates, err := collectMap3DNodeCreates(payload)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	liveVersionID, liveVersionErr := ResolveLiveVersionID()
+	syncLegacyFile := liveVersionErr == nil && liveVersionID == versionID
+
 	map3DMu.Lock()
-	writeErr := writeMap3DPayloadUnlocked(map3DVersionFilePath(versionID), payload)
-	if writeErr == nil {
-		if liveID, liveErr := ResolveLiveVersionID(); liveErr == nil && liveID == versionID {
-			_ = writeMap3DPayloadUnlocked(map3DOverridesFile, payload)
+	versionFilePath := map3DVersionFilePath(versionID)
+	previousFile, previousFileErr := os.ReadFile(versionFilePath)
+	if previousFileErr != nil && !os.IsNotExist(previousFileErr) {
+		map3DMu.Unlock()
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถอ่านข้อมูลโมเดล 3D เดิมได้"})
+		return
+	}
+	previousFileExists := previousFileErr == nil
+
+	var changedNodes []models.MapNode
+	var changedNodesBefore []models.MapNode
+	var createdNodes []models.MapNode
+	invalidLinkedNode := false
+	fileWritten := false
+	var writeErr error
+	txErr := config.DB.Transaction(func(tx *gorm.DB) error {
+		nodeIDs := make([]uint, 0, len(nodeUpdates))
+		for _, update := range nodeUpdates {
+			var before models.MapNode
+			if err := tx.Where(
+				"id = ? AND version_id = ? AND is_building = ?",
+				update.NodeID,
+				versionID,
+				true,
+			).First(&before).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					invalidLinkedNode = true
+				}
+				return err
+			}
+
+			updates := map[string]any{
+				"lat":  update.Lat,
+				"lng":  update.Lng,
+				"geom": gorm.Expr("ST_SetSRID(ST_MakePoint(?, ?), 4326)", update.Lng, update.Lat),
+			}
+			if update.Name != "" {
+				updates["name"] = update.Name
+			}
+			result := tx.Model(&models.MapNode{}).
+				Where("id = ? AND version_id = ? AND is_building = ?", update.NodeID, versionID, true).
+				Updates(updates)
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected == 0 {
+				invalidLinkedNode = true
+				return gorm.ErrRecordNotFound
+			}
+
+			var after models.MapNode
+			if err := tx.First(&after, update.NodeID).Error; err != nil {
+				return err
+			}
+			if before.Lat != after.Lat || before.Lng != after.Lng || before.Name != after.Name {
+				changedNodesBefore = append(changedNodesBefore, before)
+				changedNodes = append(changedNodes, after)
+				nodeIDs = append(nodeIDs, update.NodeID)
+			}
+		}
+
+		for _, create := range nodeCreates {
+			created, err := createMapNodeFrom3D(tx, versionID, create)
+			if err != nil {
+				return err
+			}
+			createdNodes = append(createdNodes, created)
+
+			linkedNodeID := created.ID
+			if create.IsCustomPart {
+				payload.CustomParts[create.CustomPartIndex].LinkedNodeID = &linkedNodeID
+			} else {
+				override := payload.Overrides[create.OverrideID]
+				override.LinkedNodeID = &linkedNodeID
+				payload.Overrides[create.OverrideID] = override
+			}
+		}
+
+		if len(nodeIDs) > 0 {
+			if err := tx.Exec(`
+				UPDATE map_edges AS e
+				SET distance_m = ST_Distance(a.geom::geography, b.geom::geography),
+				    geom = ST_MakeLine(a.geom, b.geom)
+				FROM map_nodes AS a, map_nodes AS b
+				WHERE e.version_id = ?
+				  AND e.from_node = a.id
+				  AND e.to_node = b.id
+				  AND (e.from_node IN ? OR e.to_node IN ?)
+			`, versionID, nodeIDs, nodeIDs).Error; err != nil {
+				return err
+			}
+		}
+
+		writeErr = writeMap3DPayloadUnlocked(versionFilePath, payload)
+		if writeErr != nil {
+			return writeErr
+		}
+		fileWritten = true
+		return nil
+	})
+	if txErr != nil {
+		if fileWritten {
+			if previousFileExists {
+				if restoreErr := os.WriteFile(versionFilePath, previousFile, 0o644); restoreErr != nil {
+					log.Printf("Warning: failed to restore 3D override file after database transaction failure: %v", restoreErr)
+				}
+			} else if removeErr := os.Remove(versionFilePath); removeErr != nil && !os.IsNotExist(removeErr) {
+				log.Printf("Warning: failed to remove 3D override file after database transaction failure: %v", removeErr)
+			}
+		}
+		map3DMu.Unlock()
+		if writeErr != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถบันทึกข้อมูลโมเดล 3D ได้"})
+			return
+		}
+		if invalidLinkedNode {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "ไม่พบอาคารที่เชื่อมกับโมเดล 3D ในเวอร์ชันนี้"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถอัปเดตข้อมูลอาคารจากโมเดล 3D ได้"})
+		return
+	}
+
+	if syncLegacyFile {
+		if err := writeMap3DPayloadUnlocked(map3DOverridesFile, payload); err != nil {
+			log.Printf("Warning: failed to sync legacy 3D override file: %v", err)
 		}
 	}
 	map3DMu.Unlock()
 
-	if writeErr != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถบันทึกข้อมูลโมเดล 3D ได้"})
-		return
+	for i, after := range changedNodes {
+		before := changedNodesBefore[i]
+		changes := []string{"ซิงก์ข้อมูลจากโมเดล 3D"}
+		if before.Name != after.Name {
+			changes = append(changes, fmt.Sprintf("เปลี่ยนชื่อเป็น \"%s\"", after.Name))
+		}
+		if before.Lat != after.Lat || before.Lng != after.Lng {
+			changes = append(changes, "ปรับตำแหน่งพิกัด")
+		}
+		RecordAuditLog(c, AuditEntry{
+			ActionType:  "node_update",
+			ActionLabel: "ซิงก์ข้อมูลอาคารจากโมเดล 3D",
+			EntityType:  "node",
+			EntityID:    after.ID,
+			BadgeText:   after.BadgeLabel,
+			TargetTitle: after.Name,
+			Summary:     strings.Join(changes, " • "),
+			Before:      before,
+			After:       after,
+		})
+	}
+	for _, created := range createdNodes {
+		RecordAuditLog(c, AuditEntry{
+			ActionType:  "node_create",
+			ActionLabel: "เพิ่มตึกจากโมเดล 3D",
+			EntityType:  "node",
+			EntityID:    created.ID,
+			BadgeText:   "อาคาร",
+			TargetTitle: created.Name,
+			Summary:     "สร้างข้อมูลอาคารจากโมเดล 3D",
+			Before:      nil,
+			After:       created,
+		})
 	}
 
 	c.JSON(http.StatusOK, payload)

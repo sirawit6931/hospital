@@ -40,6 +40,9 @@ CREATE TABLE IF NOT EXISTS map_nodes (
     version_id INTEGER REFERENCES map_versions(id) ON DELETE CASCADE,
     name VARCHAR(255) DEFAULT '',
     is_building BOOLEAN DEFAULT FALSE,
+    node_type VARCHAR(40) NOT NULL DEFAULT 'junction',
+    floor VARCHAR(40) NOT NULL DEFAULT '',
+    building_node_id INTEGER REFERENCES map_nodes(id) ON DELETE SET NULL,
     keywords TEXT DEFAULT '',
     indoor_guide TEXT DEFAULT '',
     image_url TEXT DEFAULT '',
@@ -66,6 +69,9 @@ CREATE TABLE IF NOT EXISTS map_edges (
 
 -- Upgrade existing map_nodes and map_edges safely without dropping data
 ALTER TABLE map_nodes ADD COLUMN IF NOT EXISTS version_id INTEGER;
+ALTER TABLE map_nodes ADD COLUMN IF NOT EXISTS node_type VARCHAR(40) NOT NULL DEFAULT 'junction';
+ALTER TABLE map_nodes ADD COLUMN IF NOT EXISTS floor VARCHAR(40) NOT NULL DEFAULT '';
+ALTER TABLE map_nodes ADD COLUMN IF NOT EXISTS building_node_id INTEGER REFERENCES map_nodes(id) ON DELETE SET NULL;
 ALTER TABLE map_edges ADD COLUMN IF NOT EXISTS version_id INTEGER;
 ALTER TABLE map_edges ADD COLUMN IF NOT EXISTS is_covered BOOLEAN DEFAULT FALSE;
 ALTER TABLE map_edges ADD COLUMN IF NOT EXISTS is_indoor_passthrough BOOLEAN DEFAULT FALSE;
@@ -99,6 +105,7 @@ CREATE TABLE IF NOT EXISTS categories (
 CREATE TABLE IF NOT EXISTS departments (
     id SERIAL PRIMARY KEY,
     node_id INTEGER NOT NULL REFERENCES map_nodes(id) ON DELETE CASCADE,
+    category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL,
     name VARCHAR(255) NOT NULL,
     floor VARCHAR(100) DEFAULT '',
     operating_hours VARCHAR(255) DEFAULT '',
@@ -130,6 +137,7 @@ CREATE TABLE IF NOT EXISTS announcements (
 
 CREATE INDEX IF NOT EXISTS idx_map_nodes_geom ON map_nodes USING GIST (geom);
 CREATE INDEX IF NOT EXISTS idx_map_nodes_version_id ON map_nodes (version_id);
+CREATE INDEX IF NOT EXISTS idx_map_nodes_building_node_id ON map_nodes (building_node_id);
 CREATE INDEX IF NOT EXISTS idx_map_edges_geom ON map_edges USING GIST (geom);
 CREATE INDEX IF NOT EXISTS idx_map_edges_version_id ON map_edges (version_id);
 CREATE INDEX IF NOT EXISTS idx_map_edges_from_to ON map_edges (from_node, to_node);

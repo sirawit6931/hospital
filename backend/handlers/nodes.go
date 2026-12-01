@@ -16,20 +16,55 @@ import (
 )
 
 type nodeRequest struct {
-	Name          string    `json:"name"`
-	IsBuilding    bool      `json:"is_building"`
-	BuildingCode  *string   `json:"building_code"`
-	BadgeLabel    *string   `json:"badge_label"`
-	FloorRange    *string   `json:"floor_range"`
-	ServiceStatus *string   `json:"service_status"`
-	CategoryID    *uint     `json:"category_id"`
-	ClearCategory bool      `json:"clear_category"`
-	Keywords      string    `json:"keywords"`
-	IndoorGuide   string    `json:"indoor_guide"`
-	ImageURL      string    `json:"image_url"`
-	ImageURLs     *[]string `json:"image_urls"`
-	Lat           *float64  `json:"lat" binding:"required"`
-	Lng           *float64  `json:"lng" binding:"required"`
+	Name           string    `json:"name"`
+	IsBuilding     bool      `json:"is_building"`
+	NodeType       string    `json:"node_type"`
+	Floor          string    `json:"floor"`
+	BuildingNodeID uint      `json:"building_node_id"`
+	BuildingCode   *string   `json:"building_code"`
+	BadgeLabel     *string   `json:"badge_label"`
+	FloorRange     *string   `json:"floor_range"`
+	ServiceStatus  *string   `json:"service_status"`
+	CategoryID     *uint     `json:"category_id"`
+	ClearCategory  bool      `json:"clear_category"`
+	Keywords       string    `json:"keywords"`
+	IndoorGuide    string    `json:"indoor_guide"`
+	ImageURL       string    `json:"image_url"`
+	ImageURLs      *[]string `json:"image_urls"`
+	Lat            *float64  `json:"lat" binding:"required"`
+	Lng            *float64  `json:"lng" binding:"required"`
+}
+
+func normalizeNodeType(raw string, isBuilding bool) (string, error) {
+	nodeType := strings.TrimSpace(raw)
+	if nodeType == "" {
+		if isBuilding {
+			return "building", nil
+		}
+		return "junction", nil
+	}
+	switch nodeType {
+	case "building", "junction", "building_entrance", "indoor_walkway", "elevator", "stairs":
+		return nodeType, nil
+	default:
+		return "", fmt.Errorf("ประเภทจุดนำทางไม่ถูกต้อง")
+	}
+}
+
+func validateBuildingNodeID(db *gorm.DB, versionID, buildingNodeID, nodeID uint) (bool, error) {
+	if buildingNodeID == 0 {
+		return true, nil
+	}
+	if buildingNodeID == nodeID {
+		return false, nil
+	}
+	var count int64
+	if err := db.Model(&models.MapNode{}).
+		Where("id = ? AND version_id = ? AND is_building = ?", buildingNodeID, versionID, true).
+		Count(&count).Error; err != nil {
+		return false, err
+	}
+	return count > 0, nil
 }
 
 func sanitizeImageURLs(urls []string, coverURL string) ([]string, string) {
@@ -202,6 +237,20 @@ func CreateNode(c *gin.Context) {
 		})
 		return
 	}
+	nodeType, err := normalizeNodeType(req.NodeType, req.IsBuilding)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	validBuilding, err := validateBuildingNodeID(config.DB, versionID, req.BuildingNodeID, 0)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to validate building association"})
+		return
+	}
+	if !validBuilding {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "อาคารที่เลือกไม่ถูกต้องสำหรับจุดนี้"})
+		return
+	}
 
 	buildingCode := ""
 	if req.BuildingCode != nil {
@@ -234,13 +283,16 @@ func CreateNode(c *gin.Context) {
 
 	var created models.MapNode
 	err = config.DB.Raw(`
-		INSERT INTO map_nodes (version_id, name, is_building, building_code, badge_label, floor_range, service_status, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, geom)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ST_SetSRID(ST_MakePoint(?, ?), 4326))
-		RETURNING id, version_id, name, is_building, building_code, badge_label, floor_range, service_status, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, created_at
+		INSERT INTO map_nodes (version_id, name, is_building, node_type, floor, building_node_id, building_code, badge_label, floor_range, service_status, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, geom)
+		VALUES (?, ?, ?, ?, ?, NULLIF(?, 0), ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ST_SetSRID(ST_MakePoint(?, ?), 4326))
+		RETURNING id, version_id, name, is_building, node_type, floor, building_node_id, building_code, badge_label, floor_range, service_status, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, created_at
 	`,
 		versionID,
 		strings.TrimSpace(req.Name),
 		req.IsBuilding,
+		nodeType,
+		strings.TrimSpace(req.Floor),
+		req.BuildingNodeID,
 		buildingCode,
 		badgeLabel,
 		floorRange,
@@ -325,6 +377,20 @@ func UpdateNode(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch existing node"})
 		return
 	}
+	nodeType, err := normalizeNodeType(req.NodeType, req.IsBuilding)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	validBuilding, err := validateBuildingNodeID(config.DB, before.VersionID, req.BuildingNodeID, uint(id))
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to validate building association"})
+		return
+	}
+	if !validBuilding {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "อาคารที่เลือกไม่ถูกต้องสำหรับจุดนี้"})
+		return
+	}
 
 	nextCode := before.BuildingCode
 	if req.BuildingCode != nil {
@@ -384,6 +450,9 @@ func UpdateNode(c *gin.Context) {
 			UPDATE map_nodes
 			SET name = ?,
 			    is_building = ?,
+			    node_type = ?,
+			    floor = ?,
+			    building_node_id = NULLIF(?, 0),
 			    building_code = ?,
 			    badge_label = ?,
 			    floor_range = ?,
@@ -397,10 +466,13 @@ func UpdateNode(c *gin.Context) {
 			    lng = ?,
 			    geom = ST_SetSRID(ST_MakePoint(?, ?), 4326)
 			WHERE id = ?
-			RETURNING id, version_id, name, is_building, building_code, badge_label, floor_range, service_status, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, created_at
+			RETURNING id, version_id, name, is_building, node_type, floor, building_node_id, building_code, badge_label, floor_range, service_status, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, created_at
 		`,
 			strings.TrimSpace(req.Name),
 			req.IsBuilding,
+			nodeType,
+			strings.TrimSpace(req.Floor),
+			req.BuildingNodeID,
 			nextCode,
 			nextBadge,
 			nextFloors,
