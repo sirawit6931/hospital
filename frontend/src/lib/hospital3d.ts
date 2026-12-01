@@ -886,6 +886,14 @@ export function bindMapNodesTo3DBuildings(
     const explicitId = f.properties.linked_node_id;
     if (explicitId && dbNodeById.has(explicitId)) {
       const node = dbNodeById.get(explicitId)!;
+      if (node.name) {
+        f.properties.name = node.name;
+        if (!f.properties.is_wing) {
+          f.properties.short_name = node.name;
+        }
+      }
+      f.properties.keywords = node.keywords || f.properties.keywords;
+      f.properties.indoor_guide = node.indoor_guide || f.properties.indoor_guide;
       nodeByFeatureId.set(f.properties.id, node);
       if (!featureIdByNodeId.has(node.id)) {
         featureIdByNodeId.set(node.id, f.properties.id);
@@ -934,10 +942,11 @@ export function bindMapNodesTo3DBuildings(
 
     if (matched) {
       claimedFeatureIds.add(matched.properties.id);
-      matched.properties.name = node.name || matched.properties.name;
-      // Preserve curated official wall-map short_name & authentic wall-map color
-      if (!matched.properties.short_name && node.name) {
-        matched.properties.short_name = node.name;
+      if (node.name) {
+        matched.properties.name = node.name;
+        if (!matched.properties.is_wing) {
+          matched.properties.short_name = node.name;
+        }
       }
       matched.properties.category = category;
       if (!matched.properties.color) {
@@ -951,44 +960,9 @@ export function bindMapNodesTo3DBuildings(
 
       nodeByFeatureId.set(matched.properties.id, node);
       featureIdByNodeId.set(node.id, matched.properties.id);
-    } else {
-      const synthId = `db-node-${node.id}`;
-      const synthHeight = inferHeightFromNodeName(node.name || "", 16);
-      const synthFeature: GeoJSONPolygonFeature<Building3DProps> = {
-        type: "Feature",
-        id: clonedFeatures.length + 1,
-        properties: {
-          id: synthId,
-          name: node.name || `อาคาร #${node.id}`,
-          short_name: node.name || `อาคาร #${node.id}`,
-          category,
-          levels: Math.max(1, Math.round(synthHeight / 4)),
-          height: synthHeight,
-          base_height: 0,
-          priority: 1,
-          keywords: node.keywords,
-          indoor_guide: node.indoor_guide,
-          color,
-          source: "database",
-          width_m: 28,
-          depth_m: 20,
-          angle_deg: -24,
-          center_lng: node.lng,
-          center_lat: node.lat,
-          linked_node_id: node.id,
-          is_target: targetNodeId === node.id,
-          is_selected: selectedBuildingId === synthId,
-          route_through: false,
-        },
-        geometry: {
-          type: "Polygon",
-          coordinates: [createSyntheticBuildingPolygon(node.lat, node.lng)],
-        },
-      };
-      clonedFeatures.push(synthFeature);
-      nodeByFeatureId.set(synthId, node);
-      featureIdByNodeId.set(node.id, synthId);
     }
+    // Buildings not yet placed on the 3D map (no explicit linked_node_id and no matching 3D footprint)
+    // intentionally do NOT spawn synthetic ghost boxes — admins place them explicitly via 3D Studio.
   }
 
   // Flag buildings crossed by the active route, user walking inside, or X-Ray mode ON
@@ -1089,4 +1063,46 @@ export function bindMapNodesTo3DBuildings(
     hasRouteThroughAnyBuilding,
     userInsideBuildingName,
   };
+}
+
+/**
+ * Estimates a default 3D extrusion height (in meters) from a building's `floor_range`
+ * (e.g. "1 - 10", "4 ชั้น") or `name` (e.g. "ตึก 8 ชั้น"). Falls back to `fallbackHeight`.
+ */
+export function inferHeightFromBuilding(
+  node: Pick<MapNode, "name" | "floor_range">,
+  fallbackHeight = 14
+): number {
+  const rangeStr = (node.floor_range || "").trim();
+  if (rangeStr) {
+    const nums = rangeStr.match(/\d+/g)?.map((n) => Number(n)).filter((n) => n > 0 && n <= 30);
+    if (nums && nums.length > 0) {
+      const maxFloor = Math.max(...nums);
+      return Math.max(8, Math.min(48, maxFloor * 4));
+    }
+  }
+  return inferHeightFromNodeName(node.name || "", fallbackHeight);
+}
+
+/**
+ * Computes which database building IDs (`map_nodes.id`) are currently represented by a real
+ * (non-synthetic) 3D building footprint — either via explicit `linked_node_id` or spatial binding.
+ */
+export function computePlaced3DBuildingNodeIds(
+  dataset: SakonHospital3DDataset | null,
+  overrides3D: Map3DOverridesPayload | null | undefined,
+  dbBuildings: MapNode[]
+): Set<number> {
+  const placed = new Set<number>();
+  if (!dataset) return placed;
+
+  const effective = apply3DOverrides(dataset, overrides3D);
+  const bound = bindMapNodesTo3DBuildings(effective, dbBuildings, null);
+
+  for (const [nodeId, featureId] of bound.featureIdByNodeId.entries()) {
+    if (!featureId.startsWith("db-node-")) {
+      placed.add(nodeId);
+    }
+  }
+  return placed;
 }

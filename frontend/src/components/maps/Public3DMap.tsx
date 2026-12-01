@@ -84,6 +84,7 @@ interface Public3DMapProps {
   isAutoRerouting: boolean;
   distanceToTargetMeters: number | null;
   focusedNode: MapNode | null;
+  highlightedBuildingIds?: number[] | null;
   targetBuilding: MapNode | null;
   routeData: RouteResponse | null;
   isNavigating: boolean;
@@ -228,6 +229,7 @@ function Public3DMap({
   isAutoRerouting,
   distanceToTargetMeters,
   focusedNode,
+  highlightedBuildingIds = null,
   targetBuilding,
   routeData,
   isNavigating,
@@ -260,6 +262,7 @@ function Public3DMap({
   const rawGhostMarkerRef = useRef<maplibregl.Marker | null>(null);
   const targetMarkerRef = useRef<maplibregl.Marker | null>(null);
   const focusedMarkerRef = useRef<maplibregl.Marker | null>(null);
+  const highlightedMarkersRef = useRef<maplibregl.Marker[]>([]);
   const userInsideFeatureIdsRef = useRef<Set<string | number>>(new Set());
   const userInsideBaseBuildingsRef = useRef<
     ReturnType<typeof bindMapNodesTo3DBuildings> | null
@@ -1293,6 +1296,8 @@ function Public3DMap({
       rawGhostMarkerRef.current?.remove();
       targetMarkerRef.current?.remove();
       focusedMarkerRef.current?.remove();
+      highlightedMarkersRef.current.forEach((m) => m.remove());
+      highlightedMarkersRef.current = [];
       userInsideFeatureIdsRef.current.clear();
       userInsideBaseBuildingsRef.current = null;
       map.remove();
@@ -2118,6 +2123,113 @@ function Public3DMap({
       essential: true,
     });
   }, [focusedNode, targetBuilding?.id, mapReady]);
+
+  // Highlight & zoom to buildings bound to an active Quick Menu chip
+  const highlightedIdsKey =
+    highlightedBuildingIds && highlightedBuildingIds.length > 0
+      ? highlightedBuildingIds.join(",")
+      : "";
+
+  useEffect(() => {
+    const map = mapRef.current;
+    highlightedMarkersRef.current.forEach((m) => m.remove());
+    highlightedMarkersRef.current = [];
+
+    if (!map || !mapReady || !highlightedIdsKey || isNavigating) return;
+
+    const idSet = new Set(
+      highlightedIdsKey
+        .split(",")
+        .map((s) => Number(s))
+        .filter((n) => Number.isFinite(n) && n > 0)
+    );
+    const matched = buildings.filter((b) => idSet.has(b.id));
+    if (matched.length === 0) return;
+
+    // Render pulsing teal pin markers on each highlighted building
+    for (const b of matched) {
+      if (targetBuilding?.id === b.id || focusedNode?.id === b.id) continue;
+      const el = document.createElement("button");
+      el.type = "button";
+      el.title = getBuildingName(b, lang);
+      el.setAttribute("aria-label", getBuildingName(b, lang));
+      el.style.cssText =
+        "position:relative;width:30px;height:30px;display:flex;align-items:center;justify-content:center;cursor:pointer;background:transparent;border:0;padding:0;";
+      const pulse = document.createElement("span");
+      pulse.style.cssText =
+        "position:absolute;inset:0;border-radius:9999px;background:rgba(15,118,110,0.34);animation:ping 1.8s cubic-bezier(0,0,0.2,1) infinite;";
+      const core = document.createElement("span");
+      core.style.cssText =
+        "position:relative;width:16px;height:16px;border-radius:9999px;background:#0F766E;border:3px solid #FFFFFF;box-shadow:0 3px 10px rgba(15,23,42,0.35);";
+      el.appendChild(pulse);
+      el.appendChild(core);
+      el.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        onSelectBuildingRef.current(b);
+      });
+
+      const marker = new maplibregl.Marker({
+        element: el,
+        anchor: "center",
+      })
+        .setLngLat([b.lng, b.lat])
+        .addTo(map);
+      highlightedMarkersRef.current.push(marker);
+    }
+
+    // Frame camera cleanly around 1 or multiple highlighted buildings
+    map.stop();
+    const isDesktop =
+      typeof window !== "undefined" && window.innerWidth >= 768;
+    const padding = isDesktop
+      ? { top: 88, bottom: 56, left: 410, right: 72 }
+      : {
+          top: 132,
+          bottom: Math.round(
+            (typeof window !== "undefined" ? window.innerHeight : 800) * 0.48
+          ),
+          left: 36,
+          right: 36,
+        };
+
+    if (matched.length === 1) {
+      const only = matched[0];
+      map.easeTo({
+        center: [only.lng, only.lat],
+        zoom: Math.min(Math.max(map.getZoom(), 17.6), 18.2),
+        pitch: map.getPitch(),
+        bearing: map.getBearing(),
+        padding,
+        duration: 700,
+        easing: CUBIC_EASE_OUT,
+        essential: true,
+      });
+    } else {
+      const bounds = new maplibregl.LngLatBounds();
+      for (const b of matched) {
+        bounds.extend([b.lng, b.lat]);
+      }
+      map.fitBounds(bounds, {
+        padding,
+        maxZoom: 17.6,
+        duration: 750,
+        essential: true,
+      });
+    }
+
+    return () => {
+      highlightedMarkersRef.current.forEach((m) => m.remove());
+      highlightedMarkersRef.current = [];
+    };
+  }, [
+    highlightedIdsKey,
+    buildings,
+    focusedNode?.id,
+    targetBuilding?.id,
+    isNavigating,
+    mapReady,
+    lang,
+  ]);
 
   // Desktop 360° Orbit Mode (Left-click drag when orbitMode is ON, or Middle-click / Shift+Left drag anytime) + Q/E keys
   useEffect(() => {

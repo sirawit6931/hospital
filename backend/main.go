@@ -130,6 +130,7 @@ func main() {
 		api.GET("/categories", handlers.GetPublicCategories)
 		api.GET("/service-points", handlers.GetPublicServicePoints)
 		api.GET("/announcements", handlers.GetPublicAnnouncements)
+		api.GET("/quick-menus", handlers.GetPublicQuickMenus)
 
 		// Public admin authentication & logout
 		api.POST("/admin/login", handlers.AdminLogin)
@@ -186,6 +187,12 @@ func main() {
 			admin.POST("/announcements", handlers.CreateAnnouncement)
 			admin.PUT("/announcements/:id", handlers.UpdateAnnouncement)
 			admin.DELETE("/announcements/:id", handlers.DeleteAnnouncement)
+
+			// Quick Menu Buttons CRUD
+			admin.GET("/quick-menus", handlers.GetAdminQuickMenus)
+			admin.POST("/quick-menus", handlers.CreateQuickMenu)
+			admin.PUT("/quick-menus/:id", handlers.UpdateQuickMenu)
+			admin.DELETE("/quick-menus/:id", handlers.DeleteQuickMenu)
 
 			// Survey Tracks (legacy + upgraded /survey-tracks endpoints with append, merge, split)
 			admin.GET("/surveys", handlers.GetSurveys)

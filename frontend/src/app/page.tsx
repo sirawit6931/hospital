@@ -19,6 +19,7 @@ import {
   type Announcement,
   type Category,
   type MapNode,
+  type QuickMenuButton,
   type RouteResponse,
   type ServicePoint,
 } from "@/lib/api";
@@ -49,6 +50,7 @@ import {
   getBuildingName,
   getCategoryName,
   translateCategoryLabel,
+  translateText,
 } from "@/lib/hospitalTranslations";
 import AnnouncementBanner from "@/components/AnnouncementBanner";
 import BuildingCard from "@/components/BuildingCard";
@@ -126,6 +128,10 @@ function HomePageContent() {
   const [isLoadingServices, setIsLoadingServices] = useState(true);
   const [servicesError, setServicesError] = useState<string | null>(null);
   const [announcements, setAnnouncements] = useState<Announcement[]>([]);
+  const [quickMenus, setQuickMenus] = useState<QuickMenuButton[]>([]);
+  const [quickMenusLoaded, setQuickMenusLoaded] = useState(false);
+  const [activeQuickMenu, setActiveQuickMenu] =
+    useState<QuickMenuButton | null>(null);
   const [qrOriginNode, setQrOriginNode] = useState<MapNode | null>(null);
   const [qrBannerDismissed, setQrBannerDismissed] = useState(false);
   const [previewVersionId, setPreviewVersionId] = useState<number | null>(null);
@@ -325,10 +331,11 @@ function HomePageContent() {
   const fetchPublicMetadata = useCallback(async () => {
     setIsLoadingServices(true);
     setServicesError(null);
-    const [catResult, spResult, annResult] = await Promise.allSettled([
+    const [catResult, spResult, annResult, qmResult] = await Promise.allSettled([
       api.get<Category[]>("/api/categories"),
       api.get<ServicePoint[]>("/api/service-points"),
       api.get<Announcement[]>("/api/announcements"),
+      api.get<QuickMenuButton[]>("/api/quick-menus"),
     ]);
 
     if (catResult.status === "fulfilled" && Array.isArray(catResult.value.data)) {
@@ -351,6 +358,11 @@ function HomePageContent() {
 
     if (annResult.status === "fulfilled" && Array.isArray(annResult.value.data)) {
       setAnnouncements(annResult.value.data);
+    }
+
+    if (qmResult.status === "fulfilled" && Array.isArray(qmResult.value.data)) {
+      setQuickMenus(qmResult.value.data);
+      setQuickMenusLoaded(true);
     }
   }, []);
 
@@ -638,6 +650,12 @@ function HomePageContent() {
       if (lang === "th" || !cat.name_en) toTranslate.push(cat.name);
     }
 
+    for (const qm of quickMenus) {
+      if (lang === "th" || !qm.label_en?.trim()) {
+        toTranslate.push(qm.label);
+      }
+    }
+
     if (routeData) {
       for (const edge of routeData.route_edges || []) {
         toTranslate.push(edge.instruction);
@@ -657,6 +675,7 @@ function HomePageContent() {
     buildings,
     servicePoints,
     categories,
+    quickMenus,
     routeData,
     requestTranslations,
   ]);
@@ -1279,6 +1298,7 @@ function HomePageContent() {
     setSearchInput("");
     setAppliedQuery("");
     setActiveChipId(null);
+    setActiveQuickMenu(null);
     fetchBuildings("");
   };
 
@@ -1287,6 +1307,7 @@ function HomePageContent() {
     setAppliedQuery(fillText);
     setActiveFilter("all");
     setActiveChipId(null);
+    setActiveQuickMenu(null);
     setFocusedNode(building);
   };
 
@@ -1294,6 +1315,7 @@ function HomePageContent() {
     // Tapping an active chip collapses the overlay back to pure map
     if (activeChipId === chip.id) {
       setActiveChipId(null);
+      setActiveQuickMenu(null);
       setSearchInput("");
       setAppliedQuery("");
       setActiveFilter("all");
@@ -1304,21 +1326,33 @@ function HomePageContent() {
 
     setActiveChipId(chip.id);
     if (chip.action.type === "services") {
+      setActiveQuickMenu(null);
       setPanelView("services");
       setSheetDetent("half");
     } else if (chip.action.type === "all_buildings") {
+      setActiveQuickMenu(null);
       setSearchInput("");
       setAppliedQuery("");
       setActiveFilter("all");
       setPanelView("buildings");
       setSheetDetent("half");
+    } else if (chip.action.type === "buildings_list") {
+      setSearchInput("");
+      setAppliedQuery("");
+      setActiveFilter("all");
+      setFocusedNode(null);
+      setActiveQuickMenu(chip.action.quickMenu);
+      setPanelView("buildings");
+      setSheetDetent("half");
     } else if (chip.action.type === "search") {
+      setActiveQuickMenu(null);
       setSearchInput(chip.action.query);
       setAppliedQuery(chip.action.query);
       setActiveFilter("all");
       setPanelView("buildings");
       setSheetDetent("half");
     } else if (chip.action.type === "filter") {
+      setActiveQuickMenu(null);
       setSearchInput("");
       setAppliedQuery("");
       setActiveFilter(chip.action.categoryId);
@@ -1331,6 +1365,7 @@ function HomePageContent() {
     setDetailBuilding(building);
     setFocusedNode(building);
     setActiveChipId(null);
+    setActiveQuickMenu(null);
     setPanelView("detail");
     setSheetDetent("half");
   }, []);
@@ -1347,6 +1382,7 @@ function HomePageContent() {
       setFocusedNode(null);
     }
     setActiveChipId(null);
+    setActiveQuickMenu(null);
     setPanelView("none");
     setSheetDetent("peek");
   };
@@ -1474,6 +1510,19 @@ function HomePageContent() {
     const sourceList = allBuildings.length > 0 ? allBuildings : buildings;
     const liveQuery = searchInput.trim();
 
+    if (activeQuickMenu && !liveQuery) {
+      const boundIds = Array.isArray(activeQuickMenu.building_ids)
+        ? activeQuickMenu.building_ids
+        : [];
+      const byId = new Map(sourceList.map((b) => [b.id, b]));
+      const ordered: MapNode[] = [];
+      for (const id of boundIds) {
+        const match = byId.get(id);
+        if (match) ordered.push(match);
+      }
+      return ordered;
+    }
+
     if (liveQuery) {
       const ranked = rankBuildingsByQuery(sourceList, liveQuery).map(
         (m) => m.building
@@ -1490,7 +1539,14 @@ function HomePageContent() {
     return sourceList.filter(
       (b) => classifyBuilding(b, categories).category === activeFilter
     );
-  }, [allBuildings, buildings, searchInput, activeFilter, categories]);
+  }, [
+    allBuildings,
+    buildings,
+    searchInput,
+    activeFilter,
+    categories,
+    activeQuickMenu,
+  ]);
 
   const qrOriginNotice =
     qrOriginNode &&
@@ -1536,7 +1592,7 @@ function HomePageContent() {
   const buildingCategoryTabs = (
     <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
       {filterChips.map((chip) => {
-        const isActive = activeFilter === chip.id;
+        const isActive = !activeQuickMenu && activeFilter === chip.id;
         const totalCount =
           allBuildings.length > 0 ? allBuildings.length : buildings.length;
         const countSuffix =
@@ -1545,7 +1601,11 @@ function HomePageContent() {
           <button
             key={chip.id}
             type="button"
-            onClick={() => setActiveFilter(chip.id)}
+            onClick={() => {
+              setActiveQuickMenu(null);
+              setActiveChipId(null);
+              setActiveFilter(chip.id);
+            }}
             className={`h-8 px-3 rounded-full text-xs font-semibold whitespace-nowrap border transition-colors inline-flex items-center gap-1.5 shrink-0 cursor-pointer ${isActive
               ? "bg-[#0F766E] border-[#0F766E] text-white"
               : "bg-slate-50 border-slate-200/90 text-slate-700 hover:border-teal-300 hover:text-[#0F766E]"
@@ -1729,6 +1789,10 @@ function HomePageContent() {
     isAutoRerouting,
     distanceToTargetMeters,
     focusedNode,
+    highlightedBuildingIds:
+      panelView === "buildings" && activeQuickMenu
+        ? activeQuickMenu.building_ids
+        : null,
     targetBuilding,
     routeData,
     isNavigating,
@@ -1758,6 +1822,13 @@ function HomePageContent() {
   // Unified single MapLibre GL instance handles 3D, Satellite, and 2D Road without ever unmounting
   const activeMapElement = <Public3DMap {...sharedMapProps} />;
 
+  const activeQuickMenuLabel = activeQuickMenu
+    ? lang === "en"
+      ? activeQuickMenu.label_en?.trim() ||
+        translateText(activeQuickMenu.label, "en")
+      : translateText(activeQuickMenu.label, "th") || activeQuickMenu.label
+    : "";
+
   const activePanelTitle =
     panelView === "route"
       ? targetBuilding
@@ -1770,10 +1841,12 @@ function HomePageContent() {
               `ผลการค้นหา "${searchInput.trim()}"`,
               `Results for "${searchInput.trim()}"`
             )
-          : t(
-              `อาคารทั้งหมด (${filteredBuildings.length})`,
-              `All Buildings (${filteredBuildings.length})`
-            );
+          : activeQuickMenu
+            ? `${activeQuickMenuLabel} (${filteredBuildings.length})`
+            : t(
+                `อาคารทั้งหมด (${filteredBuildings.length})`,
+                `All Buildings (${filteredBuildings.length})`
+              );
 
   const activePanelBody = (
     <>
@@ -1972,10 +2045,16 @@ function HomePageContent() {
             value={searchInput}
             allBuildings={allBuildings.length > 0 ? allBuildings : buildings}
             categories={categories}
+            quickMenus={quickMenus}
+            quickMenusLoaded={quickMenusLoaded}
             activeChipId={activeChipId}
             gpsStatus={gpsStatus}
             onChange={(nextVal) => {
               setSearchInput(nextVal);
+              if (nextVal.trim() && activeQuickMenu) {
+                setActiveQuickMenu(null);
+                setActiveChipId(null);
+              }
               if (!nextVal.trim() && appliedQuery) {
                 setAppliedQuery("");
                 fetchBuildings("");

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -746,6 +747,126 @@ func MigrateAndSeedAdminTables() error {
 		log.Printf("Warning: failed to apply hospital relocations: %v", err)
 	}
 
+	// 9. Create quick_menu_buttons table (non-destructive) and seed default top shortcut chips when empty
+	if err := migrateAndSeedQuickMenuButtons(liveVersion.ID); err != nil {
+		log.Printf("Warning: failed to migrate/seed quick menu buttons: %v", err)
+	}
+
+	return nil
+}
+
+func migrateAndSeedQuickMenuButtons(liveVersionID uint) error {
+	createSQL := `
+		CREATE TABLE IF NOT EXISTS quick_menu_buttons (
+			id SERIAL PRIMARY KEY,
+			label TEXT NOT NULL,
+			label_en TEXT DEFAULT '',
+			icon TEXT NOT NULL DEFAULT 'Building2',
+			icon_color TEXT NOT NULL DEFAULT '#0f766e',
+			building_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+			sort_order INT NOT NULL DEFAULT 0,
+			is_active BOOLEAN NOT NULL DEFAULT TRUE,
+			created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+			updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+		);
+	`
+	if err := DB.Exec(createSQL).Error; err != nil {
+		return fmt.Errorf("failed to create quick_menu_buttons table: %w", err)
+	}
+
+	var count int64
+	if err := DB.Model(&models.QuickMenuButton{}).Count(&count).Error; err != nil {
+		return err
+	}
+	if count > 0 {
+		return nil
+	}
+
+	// Load live buildings (with departments) so we can match initial building_ids automatically
+	var liveBuildings []models.MapNode
+	query := DB.Preload("Departments").Where("is_building = true").Order("id ASC")
+	if liveVersionID > 0 {
+		query = query.Where("version_id = ?", liveVersionID)
+	}
+	_ = query.Find(&liveBuildings).Error
+
+	matchBuildingIDs := func(terms ...string) models.JSONB {
+		matched := make([]uint, 0)
+		seen := make(map[uint]bool)
+		for _, b := range liveBuildings {
+			haystack := strings.ToLower(b.Name + " " + b.Keywords + " " + b.BadgeLabel + " " + b.IndoorGuide)
+			for _, d := range b.Departments {
+				haystack += " " + strings.ToLower(d.Name+" "+d.Keywords)
+			}
+			for _, term := range terms {
+				if strings.Contains(haystack, strings.ToLower(term)) {
+					if !seen[b.ID] {
+						seen[b.ID] = true
+						matched = append(matched, b.ID)
+					}
+					break
+				}
+			}
+		}
+		raw, err := json.Marshal(matched)
+		if err != nil {
+			return models.JSONB("[]")
+		}
+		return models.JSONB(raw)
+	}
+
+	defaults := []models.QuickMenuButton{
+		{
+			Label:       "ฉุกเฉิน ER",
+			LabelEn:     "Emergency ER",
+			Icon:        "HeartPulse",
+			IconColor:   "#BE123C",
+			BuildingIDs: matchBuildingIDs("ฉุกเฉิน", "er", "อุบัติเหตุ"),
+			SortOrder:   1,
+			IsActive:    true,
+		},
+		{
+			Label:       "ผู้ป่วยนอก",
+			LabelEn:     "Outpatient",
+			Icon:        "Stethoscope",
+			IconColor:   "#0F766E",
+			BuildingIDs: matchBuildingIDs("ผู้ป่วยนอก", "opd"),
+			SortOrder:   2,
+			IsActive:    true,
+		},
+		{
+			Label:       "รับยา / การเงิน",
+			LabelEn:     "Pharmacy / Cashier",
+			Icon:        "Pill",
+			IconColor:   "#2563EB",
+			BuildingIDs: matchBuildingIDs("รับยา", "เภสัช", "การเงิน"),
+			SortOrder:   3,
+			IsActive:    true,
+		},
+		{
+			Label:       "ตรวจ / รังสี",
+			LabelEn:     "Exams / Radiology",
+			Icon:        "Activity",
+			IconColor:   "#047857",
+			BuildingIDs: matchBuildingIDs("รังสี", "เอกซเรย์", "x-ray", "mri", "วิเคราะห์", "ตรวจ"),
+			SortOrder:   4,
+			IsActive:    true,
+		},
+		{
+			Label:       "เด็ก / สูติฯ",
+			LabelEn:     "Pediatrics / OB",
+			Icon:        "Baby",
+			IconColor:   "#9F1239",
+			BuildingIDs: matchBuildingIDs("ร่มเย็น", "กุมาร", "สูติ", "เด็ก"),
+			SortOrder:   5,
+			IsActive:    true,
+		},
+	}
+
+	if err := DB.Create(&defaults).Error; err != nil {
+		return fmt.Errorf("failed to seed quick_menu_buttons: %w", err)
+	}
+	log.Printf("Seeded %d default quick_menu_buttons", len(defaults))
 	return nil
 }
 

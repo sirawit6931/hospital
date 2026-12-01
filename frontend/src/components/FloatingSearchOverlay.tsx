@@ -20,10 +20,11 @@ import {
   X,
   type LucideIcon,
 } from "lucide-react";
-import type { Category, MapNode } from "@/lib/api";
+import type { Category, MapNode, QuickMenuButton } from "@/lib/api";
 import { useLanguage } from "@/contexts/LanguageContext";
 import { classifyBuilding } from "@/lib/hospital";
 import { getBuildingName, translateText } from "@/lib/hospitalTranslations";
+import { getQuickMenuIcon } from "@/lib/quickMenuIcons";
 import {
   QUICK_SEARCH_TERMS,
   buildSearchSuggestions,
@@ -50,6 +51,7 @@ export interface QuickPoiChip {
   action:
     | { type: "filter"; categoryId: string }
     | { type: "search"; query: string }
+    | { type: "buildings_list"; buildingIds: number[]; quickMenu: QuickMenuButton }
     | { type: "services" }
     | { type: "all_buildings" };
 }
@@ -117,6 +119,8 @@ interface FloatingSearchOverlayProps {
   value: string;
   allBuildings: MapNode[];
   categories?: Category[];
+  quickMenus?: QuickMenuButton[];
+  quickMenusLoaded?: boolean;
   activeChipId: string | null;
   gpsStatus: "idle" | "locating" | "ready" | "fallback";
   onChange: (nextValue: string) => void;
@@ -160,6 +164,8 @@ export default function FloatingSearchOverlay({
   value,
   allBuildings,
   categories,
+  quickMenus,
+  quickMenusLoaded = false,
   activeChipId,
   gpsStatus,
   onChange,
@@ -172,7 +178,7 @@ export default function FloatingSearchOverlay({
   onBrandClick,
 }: FloatingSearchOverlayProps) {
   const router = useRouter();
-  const { lang, t } = useLanguage();
+  const { lang, t, translationVersion } = useLanguage();
   const [dropdownOpen, setDropdownOpen] = useState(false);
   const [highlightedIndex, setHighlightedIndex] = useState(-1);
   const [chipsCollapsed, setChipsCollapsed] = useState(false);
@@ -182,6 +188,37 @@ export default function FloatingSearchOverlay({
   const [canScrollRight, setCanScrollRight] = useState(false);
   const tapCountRef = useRef(0);
   const lastTapAtRef = useRef(0);
+
+  const displayedChips = useMemo<QuickPoiChip[]>(() => {
+    const allChip = QUICK_POI_CHIPS[0];
+    const servicesChip = QUICK_POI_CHIPS[QUICK_POI_CHIPS.length - 1];
+
+    if (!quickMenusLoaded) {
+      return QUICK_POI_CHIPS;
+    }
+
+    const dynamicMiddle: QuickPoiChip[] = (quickMenus || [])
+      .filter((qm) => qm.is_active !== false)
+      .sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0) || a.id - b.id)
+      .map((qm) => {
+        const customEn = (qm.label_en || "").trim();
+        return {
+          id: `qm-${qm.id}`,
+          label: translateText(qm.label, "th") || qm.label,
+          labelEn: customEn || translateText(qm.label, "en"),
+          icon: getQuickMenuIcon(qm.icon),
+          iconColor: qm.icon_color || "#0F766E",
+          action: {
+            type: "buildings_list",
+            buildingIds: Array.isArray(qm.building_ids) ? qm.building_ids : [],
+            quickMenu: qm,
+          },
+        };
+      });
+
+    return [allChip, ...dynamicMiddle, servicesChip];
+    // translationVersion triggers recalculation as soon as /api/translate fills dynamic cache
+  }, [quickMenus, quickMenusLoaded, translationVersion]);
 
   const updateChipsScrollState = () => {
     const el = chipsRailRef.current;
@@ -199,7 +236,7 @@ export default function FloatingSearchOverlay({
       window.clearTimeout(timer);
       window.removeEventListener("resize", updateChipsScrollState);
     };
-  }, [chipsCollapsed, lang]);
+  }, [chipsCollapsed, lang, displayedChips.length]);
 
   const scrollChipsBy = (delta: number) => {
     const el = chipsRailRef.current;
@@ -575,7 +612,7 @@ export default function FloatingSearchOverlay({
               }
               className="flex-1 min-w-0 flex items-center gap-2 overflow-x-auto no-scrollbar px-1 pb-0.5 pr-4 md:pr-2 scroll-smooth"
             >
-              {QUICK_POI_CHIPS.map((chip) => {
+              {displayedChips.map((chip) => {
                 const Icon = chip.icon;
                 const isActive = activeChipId === chip.id;
                 return (

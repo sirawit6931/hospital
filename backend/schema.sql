@@ -135,6 +135,19 @@ CREATE TABLE IF NOT EXISTS announcements (
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE IF NOT EXISTS quick_menu_buttons (
+    id SERIAL PRIMARY KEY,
+    label TEXT NOT NULL,
+    label_en TEXT DEFAULT '',
+    icon TEXT NOT NULL DEFAULT 'Building2',
+    icon_color TEXT NOT NULL DEFAULT '#0f766e',
+    building_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+    sort_order INT NOT NULL DEFAULT 0,
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE INDEX IF NOT EXISTS idx_map_nodes_geom ON map_nodes USING GIST (geom);
 CREATE INDEX IF NOT EXISTS idx_map_nodes_version_id ON map_nodes (version_id);
 CREATE INDEX IF NOT EXISTS idx_map_nodes_building_node_id ON map_nodes (building_node_id);

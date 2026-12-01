@@ -251,3 +251,21 @@ type AuditLog struct {
 func (AuditLog) TableName() string {
 	return "audit_logs"
 }
+
+// QuickMenuButton represents a configurable top quick-filter button on the public map page.
+type QuickMenuButton struct {
+	ID          uint      `gorm:"primaryKey;column:id" json:"id"`
+	Label       string    `gorm:"column:label;type:text;not null" json:"label"`
+	LabelEn     string    `gorm:"column:label_en;type:text;default:''" json:"label_en"`
+	Icon        string    `gorm:"column:icon;type:text;not null;default:'Building2'" json:"icon"`
+	IconColor   string    `gorm:"column:icon_color;type:text;not null;default:'#0f766e'" json:"icon_color"`
+	BuildingIDs JSONB     `gorm:"column:building_ids;type:jsonb;not null;default:'[]'" json:"building_ids"`
+	SortOrder   int       `gorm:"column:sort_order;not null;default:0" json:"sort_order"`
+	IsActive    bool      `gorm:"column:is_active;not null;default:true" json:"is_active"`
+	CreatedAt   time.Time `gorm:"column:created_at;autoCreateTime" json:"created_at"`
+	UpdatedAt   time.Time `gorm:"column:updated_at;autoUpdateTime" json:"updated_at"`
+}
+
+func (QuickMenuButton) TableName() string {
+	return "quick_menu_buttons"
+}

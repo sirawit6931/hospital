@@ -127,6 +127,19 @@ export interface AuditLog {
   created_at: string;
 }
 
+export interface QuickMenuButton {
+  id: number;
+  label: string;
+  label_en: string;
+  icon: string;
+  icon_color: string;
+  building_ids: number[];
+  sort_order: number;
+  is_active: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
 export interface MapEdge {
   id: number;
   version_id?: number;

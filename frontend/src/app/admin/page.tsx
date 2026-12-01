@@ -14,11 +14,13 @@ import {
   Headphones,
   Image as ImageIcon,
   Layers,
+  LayoutGrid,
   Loader2,
   Pencil,
   Phone,
   Plus,
   RefreshCw,
+  Save,
   Search,
   ShieldAlert,
   Star,
@@ -34,12 +36,19 @@ import {
   type Category,
   type Department,
   type MapNode,
+  type QuickMenuButton,
   type ServicePoint,
 } from "@/lib/api";
+import QuickMenuManager from "@/components/admin/QuickMenuManager";
 import { HOSPITAL_CENTER } from "@/lib/hospital";
+import {
+  computePlaced3DBuildingNodeIds,
+  type Map3DOverridesPayload,
+  type SakonHospital3DDataset,
+} from "@/lib/hospital3d";
 import { uploadCompressedImages } from "@/lib/imageUpload";
 
-type WorkspaceMode = "buildings" | "service_points";
+type WorkspaceMode = "buildings" | "service_points" | "quick_menus";
 
 const SERVICE_STATUS_OPTIONS: {
   value: "open" | "open_24h" | "maintenance";
@@ -439,7 +448,38 @@ export default function AdminBuildingsWorkspacePage() {
   const [categories, setCategories] = useState<Category[]>([]);
   const [departments, setDepartments] = useState<Department[]>([]);
   const [servicePoints, setServicePoints] = useState<ServicePoint[]>([]);
+  const [quickMenus, setQuickMenus] = useState<QuickMenuButton[]>([]);
+  const [dataset3D, setDataset3D] = useState<SakonHospital3DDataset | null>(
+    null
+  );
+  const [overrides3D, setOverrides3D] = useState<Map3DOverridesPayload | null>(
+    null
+  );
   const [isLoading, setIsLoading] = useState(true);
+
+  // Full-Page 2-View State: false = Full-Width Building List, true = Full-Page Building Editor
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [editorIsNew, setEditorIsNew] = useState(false);
+  const [editorDraft, setEditorDraft] = useState<{
+    name: string;
+    building_code: string;
+    badge_label: string;
+    floor_range: string;
+    category_id: number | null;
+    service_status: "open" | "open_24h" | "maintenance";
+    keywords: string;
+    indoor_guide: string;
+  }>({
+    name: "",
+    building_code: "",
+    badge_label: "",
+    floor_range: "",
+    category_id: null,
+    service_status: "open",
+    keywords: "",
+    indoor_guide: "",
+  });
+  const [isSavingEditor, setIsSavingEditor] = useState(false);
 
   const [selectedCatId, setSelectedCatId] = useState<number | "all">("all");
   const [onlyIncomplete, setOnlyIncomplete] = useState(false);
@@ -497,17 +537,34 @@ export default function AdminBuildingsWorkspacePage() {
   const loadAll = useCallback(async () => {
     setIsLoading(true);
     try {
-      const [nodesRes, catsRes, deptsRes, spRes] = await Promise.all([
+      const [nodesRes, catsRes, deptsRes, spRes, qmRes] = await Promise.all([
         api.get<MapNode[]>("/api/admin/nodes"),
         api.get<Category[]>("/api/admin/categories"),
         api.get<Department[]>("/api/admin/departments"),
         api.get<ServicePoint[]>("/api/admin/service-points"),
+        api.get<QuickMenuButton[]>("/api/admin/quick-menus"),
       ]);
       const nodeList = Array.isArray(nodesRes.data) ? nodesRes.data : [];
       setNodes(nodeList);
       setCategories(Array.isArray(catsRes.data) ? catsRes.data : []);
       setDepartments(Array.isArray(deptsRes.data) ? deptsRes.data : []);
       setServicePoints(Array.isArray(spRes.data) ? spRes.data : []);
+      setQuickMenus(Array.isArray(qmRes.data) ? qmRes.data : []);
+
+      // Load 3D GeoJSON + overrides in background to compute "วางบนแผนที่ 3D แล้ว" status badges
+      Promise.allSettled([
+        fetch("/hospital-3d-sakon.geojson").then((r) =>
+          r.ok ? (r.json() as Promise<SakonHospital3DDataset>) : null
+        ),
+        api.get<Map3DOverridesPayload>("/api/map-3d-overrides"),
+      ]).then(([geoRes, ovRes]) => {
+        if (geoRes.status === "fulfilled" && geoRes.value) {
+          setDataset3D(geoRes.value);
+        }
+        if (ovRes.status === "fulfilled" && ovRes.value?.data) {
+          setOverrides3D(ovRes.value.data);
+        }
+      });
 
       const bldgs = nodeList.filter((n) => n.is_building);
       setSelectedBuildingId((prev) => {
@@ -529,6 +586,124 @@ export default function AdminBuildingsWorkspacePage() {
     () => nodes.filter((n) => n.is_building),
     [nodes]
   );
+
+  const placed3DNodeIds = useMemo(
+    () => computePlaced3DBuildingNodeIds(dataset3D, overrides3D, buildings),
+    [dataset3D, overrides3D, buildings]
+  );
+
+  const openFullPageEditor = useCallback(
+    (building?: MapNode | null) => {
+      if (building) {
+        setSelectedBuildingId(building.id);
+        setEditorIsNew(false);
+        setEditorDraft({
+          name: building.name || "",
+          building_code: building.building_code || "",
+          badge_label: building.badge_label || "",
+          floor_range: building.floor_range || "",
+          category_id: building.category_id ?? null,
+          service_status:
+            building.service_status === "open_24h" ||
+            building.service_status === "maintenance"
+              ? building.service_status
+              : "open",
+          keywords: building.keywords || "",
+          indoor_guide: building.indoor_guide || "",
+        });
+      } else {
+        setEditorIsNew(true);
+        setEditorDraft({
+          name: "",
+          building_code: "",
+          badge_label: "",
+          floor_range: "",
+          category_id:
+            selectedCatId !== "all"
+              ? selectedCatId
+              : categories[0]?.id ?? null,
+          service_status: "open",
+          keywords: "",
+          indoor_guide: "",
+        });
+      }
+      setMode("buildings");
+      setEditorOpen(true);
+    },
+    [categories, selectedCatId]
+  );
+
+  const handleSaveFullPageEditor = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    const trimmedName = editorDraft.name.trim();
+    if (!trimmedName) {
+      showToast("error", "กรุณากรอกชื่ออาคาร");
+      return;
+    }
+
+    setIsSavingEditor(true);
+    try {
+      if (editorIsNew) {
+        const res = await api.post<MapNode>("/api/admin/nodes", {
+          name: trimmedName,
+          is_building: true,
+          node_type: "building",
+          building_code: editorDraft.building_code.trim(),
+          badge_label: editorDraft.badge_label.trim(),
+          floor_range: editorDraft.floor_range.trim(),
+          service_status: editorDraft.service_status,
+          category_id: editorDraft.category_id,
+          keywords: editorDraft.keywords.trim(),
+          indoor_guide: editorDraft.indoor_guide.trim(),
+          image_url: "",
+          image_urls: [],
+          lat: HOSPITAL_CENTER[0],
+          lng: HOSPITAL_CENTER[1],
+        });
+        const created = res.data;
+        setNodes((prev) => [...prev, created]);
+        setSelectedBuildingId(created.id);
+        setEditorIsNew(false);
+        showToast(
+          "success",
+          `เพิ่มตึก "${trimmedName}" ลงฐานข้อมูลแล้ว (สามารถเพิ่มรูป/แผนก หรือนำไปวางบนแผนที่ 3D ได้เลย)`
+        );
+      } else if (selectedBuilding) {
+        const imgs = getBuildingImages(selectedBuilding);
+        const res = await api.put<MapNode>(
+          `/api/admin/nodes/${selectedBuilding.id}`,
+          {
+            name: trimmedName,
+            is_building: true,
+            building_code: editorDraft.building_code.trim(),
+            badge_label: editorDraft.badge_label.trim(),
+            floor_range: editorDraft.floor_range.trim(),
+            service_status: editorDraft.service_status,
+            category_id: editorDraft.category_id,
+            keywords: editorDraft.keywords.trim(),
+            indoor_guide: editorDraft.indoor_guide.trim(),
+            image_url: imgs[0] || "",
+            image_urls: imgs,
+            lat: selectedBuilding.lat,
+            lng: selectedBuilding.lng,
+          }
+        );
+        setNodes((prev) =>
+          prev.map((n) =>
+            n.id === selectedBuilding.id ? { ...n, ...res.data } : n
+          )
+        );
+        showToast("success", `บันทึกข้อมูล "${trimmedName}" เรียบร้อยแล้ว`);
+      }
+    } catch (err) {
+      showToast(
+        "error",
+        extractApiError(err, "ไม่สามารถบันทึกข้อมูลอาคารได้")
+      );
+    } finally {
+      setIsSavingEditor(false);
+    }
+  };
 
   const categoryById = useMemo(() => {
     const m = new Map<number, Category>();
@@ -652,8 +827,7 @@ export default function AdminBuildingsWorkspacePage() {
     if (!suggestion) return;
 
     setSearchText(suggestion.text);
-    setSelectedBuildingId(suggestion.building.id);
-    setMobileDetailOpen(true);
+    openFullPageEditor(suggestion.building);
     setSearchSuggestionsOpen(false);
     setHighlightedSearchSuggestion(-1);
   };
@@ -1361,6 +1535,7 @@ export default function AdminBuildingsWorkspacePage() {
             if (selectedBuildingId === target.id) {
               setSelectedBuildingId(null);
               setMobileDetailOpen(false);
+              setEditorOpen(false);
             }
           } else if (target.kind === "category") {
             await api.delete(`/api/admin/categories/${target.id}`);
@@ -1388,7 +1563,7 @@ export default function AdminBuildingsWorkspacePage() {
     : 0;
 
   return (
-    <div className="flex-1 min-h-0 overflow-y-auto lg:overflow-hidden bg-[#F8FAFC] pb-20 md:pb-8">
+    <div className="flex-1 min-h-0 overflow-y-auto bg-[#F8FAFC] pb-20 md:pb-12">
       {/* Toast Notification */}
       {toast && (
         <div
@@ -1406,142 +1581,268 @@ export default function AdminBuildingsWorkspacePage() {
         </div>
       )}
 
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 py-4 sm:py-5 space-y-4 lg:h-full lg:min-h-0 lg:flex lg:flex-col lg:gap-4 lg:space-y-0">
-        {/* Header & Mode Switch */}
-        <div className="flex flex-wrap items-center justify-between gap-3 lg:shrink-0">
-          <div>
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 py-4 sm:py-6 space-y-4">
+        {/* Compact Header & Workspace Tabs (hidden while inside Full-Page Building Editor) */}
+        {!(mode === "buildings" && editorOpen) && (
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <h1 className="font-heading text-xl sm:text-2xl font-bold text-[#0F172A]">
               ข้อมูลตึก & แผนก
             </h1>
-          </div>
 
-          <div className="flex items-center gap-2">
-            <div className="inline-flex rounded-xl bg-white border border-slate-200 p-1 shadow-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex rounded-xl bg-white border border-slate-200 p-1 shadow-xs">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode("buildings");
+                    setEditorOpen(false);
+                  }}
+                  className={`min-h-[36px] px-3 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${mode === "buildings"
+                      ? "bg-[#0F766E] text-white"
+                      : "text-slate-600 hover:bg-slate-50"
+                    }`}
+                >
+                  <Building2 className="w-3.5 h-3.5" />
+                  <span>รายชื่อตึก ({buildings.length})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode("service_points");
+                    setEditorOpen(false);
+                  }}
+                  className={`min-h-[36px] px-3 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${mode === "service_points"
+                      ? "bg-[#0F766E] text-white"
+                      : "text-slate-600 hover:bg-slate-50"
+                    }`}
+                >
+                  <Headphones className="w-3.5 h-3.5" />
+                  <span>จุดบริการ ({servicePoints.length})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode("quick_menus");
+                    setEditorOpen(false);
+                  }}
+                  className={`min-h-[36px] px-3 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${mode === "quick_menus"
+                      ? "bg-[#0F766E] text-white"
+                      : "text-slate-600 hover:bg-slate-50"
+                    }`}
+                >
+                  <LayoutGrid className="w-3.5 h-3.5" />
+                  <span>ปุ่มลัดด้านบน ({quickMenus.length})</span>
+                </button>
+              </div>
+
+              {mode === "buildings" && (
+                <button
+                  type="button"
+                  onClick={() => openFullPageEditor(null)}
+                  className="min-h-[40px] px-4 rounded-xl bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>เพิ่มตึกใหม่</span>
+                </button>
+              )}
+
               <button
                 type="button"
-                onClick={() => setMode("buildings")}
-                className={`min-h-[36px] px-3 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${mode === "buildings"
-                    ? "bg-[#0F766E] text-white"
-                    : "text-slate-600 hover:bg-slate-50"
-                  }`}
+                onClick={loadAll}
+                disabled={isLoading}
+                aria-label="รีเฟรชข้อมูล"
+                className="min-h-[40px] w-10 rounded-xl bg-white border border-slate-200 hover:bg-slate-50 text-slate-600 flex items-center justify-center cursor-pointer"
               >
-                <Building2 className="w-3.5 h-3.5" />
-                <span>รายชื่อตึก ({buildings.length})</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setMode("service_points")}
-                className={`min-h-[36px] px-3 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${mode === "service_points"
-                    ? "bg-[#0F766E] text-white"
-                    : "text-slate-600 hover:bg-slate-50"
-                  }`}
-              >
-                <Headphones className="w-3.5 h-3.5" />
-                <span>จุดบริการ ({servicePoints.length})</span>
+                <RefreshCw
+                  className={`w-4 h-4 ${isLoading ? "animate-spin" : ""}`}
+                />
               </button>
             </div>
-
-            <button
-              type="button"
-              onClick={loadAll}
-              disabled={isLoading}
-              aria-label="รีเฟรชข้อมูล"
-              className="min-h-[40px] w-10 rounded-xl bg-white border border-slate-200 hover:bg-slate-50 text-slate-600 flex items-center justify-center cursor-pointer"
-            >
-              <RefreshCw
-                className={`w-4 h-4 ${isLoading ? "animate-spin" : ""}`}
-              />
-            </button>
           </div>
-        </div>
+        )}
 
-        {/* ==================== BUILDINGS PER-BUILDING WORKSPACE ==================== */}
-        {mode === "buildings" && (
+        {/* ==================== VIEW 1: FULL-WIDTH BUILDINGS DIRECTORY ==================== */}
+        {mode === "buildings" && !editorOpen && (
           <>
-            {/* Compact Category & Search Bar */}
-            <section className="sticky top-0 z-20 rounded-2xl bg-white border border-slate-200 p-3.5 shadow-xs space-y-3 lg:shrink-0">
-              <div className="flex items-center justify-between gap-2 flex-wrap">
-                <div className="flex items-center gap-2 flex-wrap">
-                  <Layers className="w-4 h-4 text-[#0F766E]" />
-                  <span className="font-heading text-sm font-bold text-[#0F172A]">
-                    หมวดหมู่
-                  </span>
-                  {selectedCatObj && (
-                    <div className="inline-flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setCatModal({
-                            id: selectedCatObj.id,
-                            name: selectedCatObj.name,
-                            slug: selectedCatObj.slug,
-                            color_hex: selectedCatObj.color_hex,
-                            badge_bg: selectedCatObj.badge_bg,
-                            sort_order: selectedCatObj.sort_order,
-                            show_in_legend: selectedCatObj.show_in_legend,
-                          })
-                        }
-                        className="px-2 py-0.5 rounded-md bg-slate-100 hover:bg-slate-200 text-[11px] font-semibold text-slate-700 inline-flex items-center gap-1 cursor-pointer"
-                      >
-                        <Pencil className="w-3 h-3" />
-                        <span>แก้ไข</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          requestDeleteTarget({
-                            kind: "category",
-                            id: selectedCatObj.id,
-                            label: selectedCatObj.name,
-                          })
-                        }
-                        className="px-2 py-0.5 rounded-md bg-rose-50 hover:bg-rose-100 text-[11px] font-semibold text-[#BE123C] inline-flex items-center gap-1 cursor-pointer"
-                      >
-                        <Trash2 className="w-3 h-3" />
-                        <span>ลบ</span>
-                      </button>
+            {/* Compact 2-Row Search + Category Filter Bar */}
+            <section className="rounded-2xl bg-white border border-slate-200 p-3.5 shadow-xs space-y-2.5">
+              {/* Row 1: Search + Quick Actions */}
+              <div className="flex flex-wrap items-center gap-2">
+                <div
+                  ref={searchWrapperRef}
+                  className="relative flex-1 min-w-[220px]"
+                  onBlur={(event) => {
+                    if (
+                      !(event.relatedTarget instanceof Node) ||
+                      !event.currentTarget.contains(event.relatedTarget)
+                    ) {
+                      setSearchSuggestionsOpen(false);
+                      setHighlightedSearchSuggestion(-1);
+                    }
+                  }}
+                >
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={searchText}
+                    onFocus={() => setSearchSuggestionsOpen(true)}
+                    onChange={(e) => {
+                      setSearchText(e.target.value);
+                      setSearchSuggestionsOpen(true);
+                      setHighlightedSearchSuggestion(-1);
+                    }}
+                    onKeyDown={handleSearchKeyDown}
+                    placeholder="ค้นหาชื่อตึก, รหัสอาคาร, ห้อง หรือแผนก..."
+                    role="combobox"
+                    aria-label="ค้นหาชื่อตึก ห้อง หรือแผนก"
+                    aria-expanded={searchSuggestionsOpen && qLower.length > 0}
+                    aria-controls="admin-building-search-suggestions"
+                    aria-haspopup="listbox"
+                    aria-autocomplete="list"
+                    autoComplete="off"
+                    className="w-full min-h-[40px] pl-10 pr-9 rounded-xl bg-slate-50 border border-slate-200 text-sm text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-[#0F766E] focus:bg-white transition-colors"
+                  />
+                  {searchText && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSearchText("");
+                        setSearchSuggestionsOpen(false);
+                        setHighlightedSearchSuggestion(-1);
+                      }}
+                      aria-label="ล้างคำค้นหา"
+                      className="absolute right-2 top-1/2 -translate-y-1/2 w-7 h-7 rounded-lg hover:bg-slate-200 text-slate-500 flex items-center justify-center cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                  {searchSuggestionsOpen && qLower && (
+                    <div
+                      id="admin-building-search-suggestions"
+                      role="listbox"
+                      className="absolute left-0 right-0 top-[calc(100%+6px)] z-50 rounded-xl bg-white border border-slate-200 shadow-[0_12px_30px_rgba(15,23,42,0.14)] overflow-hidden"
+                    >
+                      {searchSuggestions.length > 0 ? (
+                        <ul className="max-h-64 overflow-y-auto divide-y divide-slate-100">
+                          {searchSuggestions.map((suggestion, index) => (
+                            <li
+                              key={suggestion.id}
+                              role="option"
+                              aria-selected={
+                                highlightedSearchSuggestion === index
+                              }
+                            >
+                              <button
+                                type="button"
+                                onMouseDown={(event) => event.preventDefault()}
+                                onClick={() => selectSearchSuggestion(index)}
+                                className={`w-full px-3.5 py-2.5 text-left flex items-center gap-2.5 transition-colors cursor-pointer ${
+                                  highlightedSearchSuggestion === index
+                                    ? "bg-teal-50"
+                                    : "hover:bg-slate-50"
+                                }`}
+                              >
+                                {suggestion.isDepartment ? (
+                                  <Stethoscope className="w-4 h-4 shrink-0 text-[#0F766E]" />
+                                ) : (
+                                  <Building2 className="w-4 h-4 shrink-0 text-[#0F766E]" />
+                                )}
+                                <span className="min-w-0 flex-1">
+                                  <span className="block text-sm font-semibold text-slate-800 truncate">
+                                    {suggestion.text}
+                                  </span>
+                                  <span className="block text-xs text-slate-500 truncate">
+                                    {suggestion.detail}
+                                  </span>
+                                </span>
+                              </button>
+                            </li>
+                          ))}
+                        </ul>
+                      ) : (
+                        <p className="px-4 py-3 text-sm text-slate-500">
+                          ไม่พบอาคารหรือห้อง/แผนกที่ตรงกับคำค้นหา
+                        </p>
+                      )}
                     </div>
                   )}
                 </div>
 
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setOnlyIncomplete((v) => !v)}
-                    className={`min-h-[32px] px-3 rounded-full text-xs font-bold border transition-colors cursor-pointer ${onlyIncomplete
-                        ? "bg-amber-500 border-amber-500 text-white"
-                        : "bg-amber-50 border-amber-200 text-amber-800 hover:bg-amber-100"
-                      }`}
-                  >
-                    ยังไม่ครบ ({incompleteCount})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setCatModal({
-                        id: null,
-                        name: "",
-                        slug: "",
-                        color_hex: "#0F766E",
-                        badge_bg: "#CCFBF1",
-                        sort_order: categories.length + 1,
-                        show_in_legend: true,
-                      })
-                    }
-                    className="min-h-[32px] px-3 rounded-full bg-teal-50 hover:bg-teal-100 border border-teal-200 text-xs font-bold text-[#0F766E] inline-flex items-center gap-1 cursor-pointer"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>เพิ่มหมวดหมู่</span>
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => setOnlyIncomplete((v) => !v)}
+                  className={`min-h-[38px] px-3 rounded-xl text-xs font-bold border transition-colors cursor-pointer ${onlyIncomplete
+                      ? "bg-amber-500 border-amber-500 text-white"
+                      : "bg-amber-50 border-amber-200 text-amber-800 hover:bg-amber-100"
+                    }`}
+                >
+                  ยังไม่ครบ ({incompleteCount})
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    setCatModal({
+                      id: null,
+                      name: "",
+                      slug: "",
+                      color_hex: "#0F766E",
+                      badge_bg: "#CCFBF1",
+                      sort_order: categories.length + 1,
+                      show_in_legend: true,
+                    })
+                  }
+                  className="min-h-[38px] px-3 rounded-xl bg-teal-50 hover:bg-teal-100 border border-teal-200 text-xs font-bold text-[#0F766E] inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>เพิ่มหมวดหมู่</span>
+                </button>
+
+                {selectedCatObj && (
+                  <div className="inline-flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setCatModal({
+                          id: selectedCatObj.id,
+                          name: selectedCatObj.name,
+                          slug: selectedCatObj.slug,
+                          color_hex: selectedCatObj.color_hex,
+                          badge_bg: selectedCatObj.badge_bg,
+                          sort_order: selectedCatObj.sort_order,
+                          show_in_legend: selectedCatObj.show_in_legend,
+                        })
+                      }
+                      className="min-h-[38px] px-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-semibold text-slate-700 inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Pencil className="w-3.5 h-3.5" />
+                      <span>แก้หมวด</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        requestDeleteTarget({
+                          kind: "category",
+                          id: selectedCatObj.id,
+                          label: selectedCatObj.name,
+                        })
+                      }
+                      className="min-h-[38px] px-2.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-xs font-semibold text-[#BE123C] inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>ลบหมวด</span>
+                    </button>
+                  </div>
+                )}
               </div>
 
-              {/* Category Chips */}
+              {/* Row 2: Category Filter Chips */}
               <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+                <Layers className="w-3.5 h-3.5 text-slate-400 shrink-0 mr-0.5" />
                 <button
                   type="button"
                   onClick={() => setSelectedCatId("all")}
-                  className={`min-h-[34px] px-3 rounded-full text-xs font-bold whitespace-nowrap border transition-colors cursor-pointer ${selectedCatId === "all"
+                  className={`min-h-[32px] px-3 rounded-full text-xs font-bold whitespace-nowrap border transition-colors cursor-pointer ${selectedCatId === "all"
                       ? "bg-[#0F766E] border-[#0F766E] text-white"
                       : "bg-slate-50 border-slate-200 text-slate-700 hover:border-teal-300"
                     }`}
@@ -1556,7 +1857,7 @@ export default function AdminBuildingsWorkspacePage() {
                       key={cat.id}
                       type="button"
                       onClick={() => setSelectedCatId(cat.id)}
-                      className={`min-h-[34px] px-3 rounded-full text-xs font-bold whitespace-nowrap border transition-colors inline-flex items-center gap-1.5 cursor-pointer ${isActive
+                      className={`min-h-[32px] px-3 rounded-full text-xs font-bold whitespace-nowrap border transition-colors inline-flex items-center gap-1.5 cursor-pointer ${isActive
                           ? "bg-[#0F766E] border-[#0F766E] text-white"
                           : "bg-slate-50 border-slate-200 text-slate-700 hover:border-teal-300"
                         }`}
@@ -1574,694 +1875,795 @@ export default function AdminBuildingsWorkspacePage() {
                   );
                 })}
               </div>
-
-              {/* Search Bar */}
-              <div
-                ref={searchWrapperRef}
-                className="relative"
-                onBlur={(event) => {
-                  if (
-                    !(event.relatedTarget instanceof Node) ||
-                    !event.currentTarget.contains(event.relatedTarget)
-                  ) {
-                    setSearchSuggestionsOpen(false);
-                    setHighlightedSearchSuggestion(-1);
-                  }
-                }}
-              >
-                <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={searchText}
-                  onFocus={() => setSearchSuggestionsOpen(true)}
-                  onChange={(e) => {
-                    setSearchText(e.target.value);
-                    setSearchSuggestionsOpen(true);
-                    setHighlightedSearchSuggestion(-1);
-                  }}
-                  onKeyDown={handleSearchKeyDown}
-                  placeholder="ค้นหาชื่อตึก, ห้อง, แผนก เช่น ห้องเอกซเรย์, ห้องผ่าตัด..."
-                  role="combobox"
-                  aria-label="ค้นหาชื่อตึก ห้อง หรือแผนก"
-                  aria-expanded={searchSuggestionsOpen && qLower.length > 0}
-                  aria-controls="admin-building-search-suggestions"
-                  aria-haspopup="listbox"
-                  aria-autocomplete="list"
-                  autoComplete="off"
-                  className="w-full min-h-[42px] pl-10 pr-9 rounded-xl bg-slate-50 border border-slate-200 text-sm text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-[#0F766E] focus:bg-white transition-colors"
-                />
-                {searchText && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSearchText("");
-                      setSearchSuggestionsOpen(false);
-                      setHighlightedSearchSuggestion(-1);
-                    }}
-                    aria-label="ล้างคำค้นหา"
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 w-7 h-7 rounded-lg hover:bg-slate-200 text-slate-500 flex items-center justify-center cursor-pointer"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                )}
-                {searchSuggestionsOpen && qLower && (
-                  <div
-                    id="admin-building-search-suggestions"
-                    role="listbox"
-                    className="absolute left-0 right-0 top-[calc(100%+6px)] z-50 rounded-xl bg-white border border-slate-200 shadow-[0_12px_30px_rgba(15,23,42,0.14)] overflow-hidden"
-                  >
-                    {searchSuggestions.length > 0 ? (
-                      <ul className="max-h-64 overflow-y-auto divide-y divide-slate-100">
-                        {searchSuggestions.map((suggestion, index) => (
-                          <li
-                            key={suggestion.id}
-                            role="option"
-                            aria-selected={highlightedSearchSuggestion === index}
-                          >
-                            <button
-                              type="button"
-                              onMouseDown={(event) => event.preventDefault()}
-                              onClick={() => selectSearchSuggestion(index)}
-                              className={`w-full px-3.5 py-2.5 text-left flex items-center gap-2.5 transition-colors cursor-pointer ${
-                                highlightedSearchSuggestion === index
-                                  ? "bg-teal-50"
-                                  : "hover:bg-slate-50"
-                              }`}
-                            >
-                              {suggestion.isDepartment ? (
-                                <Stethoscope className="w-4 h-4 shrink-0 text-[#0F766E]" />
-                              ) : (
-                                <Building2 className="w-4 h-4 shrink-0 text-[#0F766E]" />
-                              )}
-                              <span className="min-w-0 flex-1">
-                                <span className="block text-sm font-semibold text-slate-800 truncate">
-                                  {suggestion.text}
-                                </span>
-                                <span className="block text-xs text-slate-500 truncate">
-                                  {suggestion.detail}
-                                </span>
-                              </span>
-                            </button>
-                          </li>
-                        ))}
-                      </ul>
-                    ) : (
-                      <p className="px-4 py-3 text-sm text-slate-500">
-                        ไม่พบอาคารหรือห้อง/แผนกที่ตรงกับคำค้นหา
-                      </p>
-                    )}
-                  </div>
-                )}
-              </div>
             </section>
 
+            {/* Full-Width Responsive Buildings Grid */}
             {isLoading ? (
-              <div className="rounded-2xl bg-white border border-slate-200 p-12 flex flex-col items-center justify-center gap-2 text-slate-500 lg:flex-1 lg:min-h-0">
+              <div className="rounded-2xl bg-white border border-slate-200 p-16 flex flex-col items-center justify-center gap-2 text-slate-500">
                 <Loader2 className="w-7 h-7 animate-spin text-[#0F766E]" />
                 <span className="text-sm font-medium">
                   กำลังโหลดข้อมูลอาคารและห้อง/แผนก...
                 </span>
               </div>
+            ) : filteredBuildings.length === 0 ? (
+              <div className="rounded-2xl bg-white border border-slate-200 p-12 text-center space-y-2.5">
+                <Building2 className="w-10 h-10 text-slate-300 mx-auto" />
+                <p className="text-sm font-bold text-slate-700">
+                  ไม่พบอาคารที่ตรงกับเงื่อนไข
+                </p>
+                <button
+                  type="button"
+                  onClick={() => openFullPageEditor(null)}
+                  className="min-h-[38px] px-4 rounded-xl bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>เพิ่มตึกใหม่</span>
+                </button>
+              </div>
             ) : (
-              <div className="grid grid-cols-1 lg:grid-cols-[380px_1fr] lg:grid-rows-1 gap-4 items-start lg:flex-1 lg:min-h-0 lg:items-stretch">
-                {/* LEFT COLUMN: Clean Per-Building List */}
-                <div
-                  className={`space-y-2.5 lg:h-full lg:min-h-0 lg:overflow-y-auto lg:pb-2 ${mobileDetailOpen ? "hidden lg:block" : "block"
-                    }`}
-                >
-                  <button
-                    type="button"
-                    onClick={() => openEditBuildingModal()}
-                    className="sticky top-0 z-10 w-full min-h-[44px] rounded-2xl bg-[#0F766E] hover:bg-[#115E59] text-white text-sm font-bold inline-flex items-center justify-center gap-2 shadow-sm transition-colors cursor-pointer"
-                  >
-                    <Plus className="w-4 h-4" />
-                    <span>เพิ่มตึกใหม่</span>
-                  </button>
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+                {filteredBuildings.map((b) => {
+                  const statusMeta = getServiceStatusMeta(b.service_status);
+                  const cat = b.category_id
+                    ? categoryById.get(b.category_id)
+                    : null;
+                  const bImgs = getBuildingImages(b);
+                  const bDepts = deptsByNodeId.get(b.id) ?? [];
+                  const isPlaced3D = placed3DNodeIds.has(b.id);
 
-                  {filteredBuildings.length === 0 ? (
-                    <div className="rounded-2xl bg-white border border-slate-200 p-8 text-center space-y-2">
-                      <Building2 className="w-8 h-8 text-slate-300 mx-auto" />
-                      <p className="text-sm font-bold text-slate-700">
-                        ไม่พบอาคารที่ตรงกับเงื่อนไข
-                      </p>
-                    </div>
-                  ) : (
-                    filteredBuildings.map((b) => {
-                      const statusMeta = getServiceStatusMeta(b.service_status);
-                      const cat = b.category_id
-                        ? categoryById.get(b.category_id)
-                        : null;
-                      const bImgs = getBuildingImages(b);
-                      const bDepts = deptsByNodeId.get(b.id) ?? [];
-                      const isSelected = selectedBuilding?.id === b.id;
-
-                      return (
-                        <article
-                          key={b.id}
-                          onClick={() => {
-                            setSelectedBuildingId(b.id);
-                            setMobileDetailOpen(true);
-                          }}
-                          className={`rounded-2xl bg-white border p-3.5 transition-all cursor-pointer ${isSelected
-                              ? "border-[#0F766E] ring-2 ring-teal-600/15 shadow-sm"
-                              : "border-slate-200 hover:border-teal-300"
-                            }`}
-                        >
-                          <div className="flex items-start gap-3">
-                            {/* Mini Thumbnail */}
-                            <div className="w-12 h-12 rounded-xl bg-slate-100 border border-slate-200 overflow-hidden shrink-0 flex items-center justify-center">
-                              {bImgs[0] ? (
-                                // eslint-disable-next-line @next/next/no-img-element
-                                <img
-                                  src={bImgs[0]}
-                                  alt={b.name}
-                                  className="w-full h-full object-cover"
-                                />
-                              ) : (
-                                <Building2 className="w-5 h-5 text-slate-400" />
-                              )}
-                            </div>
-
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-start justify-between gap-2">
-                                <h3 className="font-heading text-sm font-bold text-[#0F172A] leading-snug line-clamp-2">
-                                  {b.name || `อาคาร #${b.id}`}
-                                </h3>
-                                <span
-                                  className={`shrink-0 px-2 py-0.5 rounded-full text-[10px] font-bold border ${statusMeta.pillCls}`}
-                                >
-                                  {statusMeta.label}
-                                </span>
-                              </div>
-
-                              <div className="mt-1.5 flex items-center flex-wrap gap-1.5 text-[11px]">
-                                <span
-                                  className="px-2 py-0.5 rounded-md font-bold"
-                                  style={{
-                                    backgroundColor: cat?.badge_bg || "#CCFBF1",
-                                    color: cat?.color_hex || "#0F766E",
-                                  }}
-                                >
-                                  {b.badge_label || b.building_code || "อาคาร"}
-                                </span>
-                                <span
-                                  className={`px-1.5 py-0.5 rounded-md font-semibold ${bImgs.length > 0
-                                      ? "bg-emerald-50 text-emerald-700"
-                                      : "bg-amber-50 text-amber-700"
-                                    }`}
-                                >
-                                  {bImgs.length > 0
-                                    ? `${bImgs.length} รูป`
-                                    : "ยังไม่มีรูป"}
-                                </span>
-                                <span
-                                  className={`px-1.5 py-0.5 rounded-md font-semibold ${bDepts.length > 0
-                                      ? "bg-teal-50 text-[#0F766E]"
-                                      : "bg-amber-50 text-amber-700"
-                                    }`}
-                                >
-                                  {bDepts.length > 0
-                                    ? `${bDepts.length} ห้อง/แผนก`
-                                    : "ยังไม่มีแผนก"}
-                                </span>
-                              </div>
-                            </div>
+                  return (
+                    <article
+                      key={b.id}
+                      onClick={() => openFullPageEditor(b)}
+                      className="rounded-2xl bg-white border border-slate-200 hover:border-teal-400 hover:shadow-md transition-all p-4 flex flex-col justify-between gap-3.5 cursor-pointer group"
+                    >
+                      <div className="space-y-3">
+                        {/* Top row: Thumbnail + Name + Status */}
+                        <div className="flex items-start gap-3">
+                          <div className="w-16 h-16 rounded-xl bg-slate-100 border border-slate-200 overflow-hidden shrink-0 flex items-center justify-center">
+                            {bImgs[0] ? (
+                              // eslint-disable-next-line @next/next/no-img-element
+                              <img
+                                src={bImgs[0]}
+                                alt={b.name}
+                                className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                              />
+                            ) : (
+                              <Building2 className="w-6 h-6 text-slate-400" />
+                            )}
                           </div>
-                        </article>
-                      );
-                    })
-                  )}
-                </div>
 
-                {/* RIGHT COLUMN: Dedicated Per-Building Profile + Multi-Photo + Floor Tag Builder */}
-                <div
-                  className={`lg:h-full lg:min-h-0 lg:overflow-y-auto ${mobileDetailOpen ? "block" : "hidden lg:block"
-                    }`}
-                >
-                  {selectedBuilding ? (
-                    <div className="rounded-2xl bg-white border border-slate-200 shadow-xs overflow-hidden">
-                      {/* Mobile Back Bar */}
-                      <div className="lg:hidden px-4 pt-3 pb-2 border-b border-slate-100">
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex items-start justify-between gap-2">
+                              <h3 className="font-heading text-sm font-bold text-[#0F172A] leading-snug line-clamp-2 group-hover:text-[#0F766E] transition-colors">
+                                {b.name || `อาคาร #${b.id}`}
+                              </h3>
+                              <span
+                                className={`shrink-0 px-2 py-0.5 rounded-full text-[10px] font-bold border ${statusMeta.pillCls}`}
+                              >
+                                {statusMeta.label}
+                              </span>
+                            </div>
+
+                            <p className="text-[11px] font-semibold text-slate-500 truncate">
+                              {cat?.name || "ไม่ระบุหมวดหมู่"}
+                              {b.building_code ? ` · ${b.building_code}` : ""}
+                            </p>
+                          </div>
+                        </div>
+
+                        {/* Badges row: 3D Placement Status + Floors + Depts + Photos */}
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                          <span
+                            className={`px-2 py-0.5 rounded-full font-bold border inline-flex items-center gap-1 ${
+                              isPlaced3D
+                                ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                                : "bg-amber-50 text-amber-800 border-amber-200"
+                            }`}
+                          >
+                            <Box className="w-3 h-3 shrink-0" />
+                            <span>
+                              {isPlaced3D
+                                ? "วางบนแผนที่ 3D แล้ว"
+                                : "ยังไม่วางบน 3D"}
+                            </span>
+                          </span>
+
+                          {b.floor_range && (
+                            <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 font-semibold">
+                              ชั้น {b.floor_range}
+                            </span>
+                          )}
+
+                          <span
+                            className={`px-2 py-0.5 rounded-md font-semibold ${
+                              bDepts.length > 0
+                                ? "bg-teal-50 text-[#0F766E]"
+                                : "bg-slate-100 text-slate-500"
+                            }`}
+                          >
+                            {bDepts.length} ห้อง/แผนก
+                          </span>
+
+                          <span
+                            className={`px-2 py-0.5 rounded-md font-semibold ${
+                              bImgs.length > 0
+                                ? "bg-slate-100 text-slate-700"
+                                : "bg-amber-50 text-amber-700"
+                            }`}
+                          >
+                            {bImgs.length > 0
+                              ? `${bImgs.length} รูป`
+                              : "ยังไม่มีรูป"}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Card Action Footer */}
+                      <div
+                        className="flex items-center gap-2 pt-3 border-t border-slate-100"
+                        onClick={(e) => e.stopPropagation()}
+                      >
                         <button
                           type="button"
-                          onClick={() => setMobileDetailOpen(false)}
-                          className="min-h-[34px] text-xs font-bold text-[#0F766E] inline-flex items-center gap-1.5 cursor-pointer"
+                          onClick={() => openFullPageEditor(b)}
+                          className="flex-1 min-h-[36px] px-3 rounded-xl bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
                         >
-                          <ArrowLeft className="w-4 h-4" />
-                          <span>กลับรายชื่อตึกทั้งหมด</span>
+                          <Pencil className="w-3.5 h-3.5" />
+                          <span>แก้ไข</span>
                         </button>
-                      </div>
-
-                      <div className="p-4 sm:p-5 space-y-5">
-                        {/* Building Title & Actions */}
-                        <div className="flex items-start justify-between gap-3">
-                          <div className="min-w-0">
-                            <p className="text-xs font-semibold text-slate-500">
-                              {(selectedBuilding.category_id &&
-                                categoryById.get(selectedBuilding.category_id)
-                                  ?.name) ||
-                                "ไม่ระบุหมวดหมู่"}
-                            </p>
-                            <h2 className="font-heading text-lg sm:text-xl font-bold text-[#0F172A] mt-0.5 leading-snug">
-                              {selectedBuilding.name}
-                            </h2>
-                          </div>
-
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                openEditBuildingModal(selectedBuilding)
-                              }
-                              title="แก้ไขชื่อและข้อมูลพื้นฐาน"
-                              className="h-9 px-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-                            >
-                              <Pencil className="w-3.5 h-3.5" />
-                              <span className="hidden sm:inline">แก้ข้อมูลตึก</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                requestDeleteTarget({
-                                  kind: "building",
-                                  id: selectedBuilding.id,
-                                  label: selectedBuilding.name,
-                                })
-                              }
-                              aria-label="ลบอาคาร"
-                              className="w-9 h-9 rounded-xl bg-rose-50 hover:bg-rose-100 text-[#BE123C] flex items-center justify-center cursor-pointer"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
-                          </div>
-                        </div>
-
-                        {/* MULTI-PHOTO GALLERY MANAGER */}
-                        <div className="space-y-2.5">
-                          <div className="flex items-center justify-between gap-2 flex-wrap">
-                            <span className="text-xs font-bold text-slate-700 inline-flex items-center gap-1.5">
-                              <ImageIcon className="w-4 h-4 text-[#0F766E]" />
-                              <span>
-                                รูปภาพอาคาร ({selectedImages.length} รูป)
-                              </span>
-                            </span>
-
-                            <div className="flex items-center gap-2">
-                              <label className="min-h-[34px] px-3 rounded-xl bg-teal-50 hover:bg-teal-100 border border-teal-200 text-xs font-bold text-[#0F766E] inline-flex items-center gap-1.5 cursor-pointer">
-                                <Camera className="w-3.5 h-3.5" />
-                                <span>ถ่ายรูป</span>
-                                <input
-                                  type="file"
-                                  accept="image/*"
-                                  capture="environment"
-                                  className="hidden"
-                                  disabled={Boolean(uploadProgressText)}
-                                  onChange={(e) => {
-                                    handleUploadMultiplePhotos(
-                                      selectedBuilding,
-                                      e.target.files
-                                    );
-                                    e.target.value = "";
-                                  }}
-                                />
-                              </label>
-                              <label className="min-h-[34px] px-3 rounded-xl bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer">
-                                {uploadProgressText ? (
-                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                ) : (
-                                  <Upload className="w-3.5 h-3.5" />
-                                )}
-                                <span>
-                                  {uploadProgressText || "เพิ่มหลายรูป"}
-                                </span>
-                                <input
-                                  type="file"
-                                  accept="image/*"
-                                  multiple
-                                  className="hidden"
-                                  disabled={Boolean(uploadProgressText)}
-                                  onChange={(e) => {
-                                    handleUploadMultiplePhotos(
-                                      selectedBuilding,
-                                      e.target.files
-                                    );
-                                    e.target.value = "";
-                                  }}
-                                />
-                              </label>
-                            </div>
-                          </div>
-
-                          {/* Main Active Photo Preview */}
-                          <div className="relative rounded-2xl overflow-hidden bg-slate-100 border border-slate-200 aspect-[16/9] max-h-[240px] w-full flex items-center justify-center">
-                            {selectedImages[activePhotoIndex] ? (
-                              <>
-                                {/* eslint-disable-next-line @next/next/no-img-element */}
-                                <img
-                                  src={selectedImages[activePhotoIndex]}
-                                  alt={selectedBuilding.name}
-                                  className="w-full h-full object-cover"
-                                />
-                                <div className="absolute top-2.5 left-2.5 px-2.5 py-1 rounded-full bg-slate-900/75 text-white text-[11px] font-bold backdrop-blur-xs">
-                                  {activePhotoIndex === 0
-                                    ? `รูปปก (${activePhotoIndex + 1}/${selectedImages.length})`
-                                    : `รูปที่ ${activePhotoIndex + 1}/${selectedImages.length}`}
-                                </div>
-                                <div className="absolute bottom-2.5 right-2.5 flex items-center gap-1.5">
-                                  {activePhotoIndex !== 0 && (
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        handleSetCoverPhoto(
-                                          selectedBuilding,
-                                          selectedImages[activePhotoIndex]
-                                        )
-                                      }
-                                      className="h-8 px-2.5 rounded-lg bg-white/90 hover:bg-white text-slate-800 text-[11px] font-bold inline-flex items-center gap-1 shadow-xs cursor-pointer"
-                                    >
-                                      <Star className="w-3.5 h-3.5 text-amber-500" />
-                                      <span>ตั้งเป็นรูปปก</span>
-                                    </button>
-                                  )}
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      handleRemovePhoto(
-                                        selectedBuilding,
-                                        selectedImages[activePhotoIndex]
-                                      )
-                                    }
-                                    className="h-8 px-2.5 rounded-lg bg-rose-600/90 hover:bg-rose-600 text-white text-[11px] font-bold inline-flex items-center gap-1 shadow-xs cursor-pointer"
-                                  >
-                                    <Trash2 className="w-3.5 h-3.5" />
-                                    <span>ลบรูปนี้</span>
-                                  </button>
-                                </div>
-                              </>
-                            ) : (
-                              <div className="flex flex-col items-center gap-1.5 text-slate-400">
-                                <ImageIcon className="w-8 h-8" />
-                                <span className="text-xs font-medium">
-                                  ยังไม่มีรูปภาพ
-                                </span>
-                              </div>
-                            )}
-                          </div>
-
-                          {/* Thumbnail Strip */}
-                          {selectedImages.length > 1 && (
-                            <div className="flex items-center gap-2 overflow-x-auto pb-1">
-                              {selectedImages.map((url, idx) => (
-                                <button
-                                  key={`${url}-${idx}`}
-                                  type="button"
-                                  onClick={() => setActivePhotoIndex(idx)}
-                                  className={`relative w-16 h-12 rounded-xl overflow-hidden border-2 shrink-0 cursor-pointer transition-all ${idx === activePhotoIndex
-                                      ? "border-[#0F766E] ring-2 ring-teal-500/20"
-                                      : "border-slate-200 opacity-75 hover:opacity-100"
-                                    }`}
-                                >
-                                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                                  <img
-                                    src={url}
-                                    alt={`รูปที่ ${idx + 1}`}
-                                    className="w-full h-full object-cover"
-                                  />
-                                  {idx === 0 && (
-                                    <span className="absolute bottom-0 inset-x-0 bg-[#0F766E]/85 text-white text-[9px] font-bold text-center">
-                                      ปก
-                                    </span>
-                                  )}
-                                </button>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-
-                        {/* 3 Summary Stat Boxes + 3D Map Shortcut */}
-                        <div className="grid grid-cols-3 gap-2.5">
-                          <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-2.5 text-center">
-                            <p className="font-heading text-sm font-bold text-[#0F172A] truncate">
-                              {selectedBuilding.building_code ||
-                                `BLD-${String(selectedBuilding.id).padStart(
-                                  2,
-                                  "0"
-                                )}`}
-                            </p>
-                            <p className="text-[11px] text-slate-500">
-                              รหัสอาคาร
-                            </p>
-                          </div>
-                          <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-2.5 text-center">
-                            <p className="font-heading text-sm font-bold text-[#0F172A]">
-                              {floorSections.length} ชั้น
-                            </p>
-                            <p className="text-[11px] text-slate-500">
-                              {selectedBuilding.floor_range || "จำนวนชั้น"}
-                            </p>
-                          </div>
-                          <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-2.5 text-center">
-                            <p className="font-heading text-sm font-bold text-[#0F172A]">
-                              {selectedBuildingDeptsCount} ห้อง/แผนก
-                            </p>
-                            <p className="text-[11px] text-slate-500">
-                              จุดให้บริการ
-                            </p>
-                          </div>
-                        </div>
-
                         <Link
-                          href={`/admin/map?focus_node=${selectedBuilding.id}`}
-                          className="w-full min-h-[42px] rounded-xl bg-teal-50 hover:bg-teal-100 border border-teal-200 text-xs sm:text-sm font-bold text-[#0F766E] inline-flex items-center justify-center gap-2 transition-colors"
+                          href={`/admin/map?focus_node=${b.id}`}
+                          className="min-h-[36px] px-3 rounded-xl bg-teal-50 hover:bg-teal-100 border border-teal-200 text-[#0F766E] text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors"
                         >
-                          <Box className="w-4 h-4" />
-                          <span>ดูตำแหน่งบนแผนที่ 3D</span>
+                          <Box className="w-3.5 h-3.5" />
+                          <span>ดูบนแผนที่ 3D</span>
                         </Link>
-
-                        {/* FLOOR-BY-FLOOR ROOM / DEPARTMENT TAG BUILDER */}
-                        <div className="space-y-3 pt-2 border-t border-slate-100">
-                          <div className="flex items-center justify-between gap-2 flex-wrap">
-                            <div className="flex items-center gap-2">
-                              <Stethoscope className="w-4 h-4 text-[#0F766E]" />
-                              <h3 className="font-heading text-sm font-bold text-[#0F172A]">
-                                แผนกและห้องรายชั้น
-                              </h3>
-                            </div>
-
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setAddingFloorOpen((v) => !v);
-                                if (!newFloorDraft) {
-                                  setNewFloorDraft(
-                                    `ชั้น ${floorSections.length + 1}`
-                                  );
-                                }
-                              }}
-                              className="min-h-[34px] px-3 rounded-full bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
-                            >
-                              <Plus className="w-3.5 h-3.5" />
-                              <span>เพิ่มชั้น</span>
-                            </button>
-                          </div>
-
-                          {/* Add New Floor Inline Box */}
-                          {addingFloorOpen && (
-                            <form
-                              onSubmit={handleAddFloorCard}
-                              className="rounded-xl bg-teal-50/70 border border-teal-200 p-3 flex items-center gap-2"
-                            >
-                              <input
-                                type="text"
-                                value={newFloorDraft}
-                                onChange={(e) =>
-                                  setNewFloorDraft(e.target.value)
-                                }
-                                placeholder="ระบุชื่อชั้น เช่น ชั้น G, ชั้น 1, ชั้น 2"
-                                className="flex-1 min-h-[38px] px-3 rounded-lg bg-white border border-teal-200 text-sm focus:outline-none focus:border-[#0F766E]"
-                                autoFocus
-                              />
-                              <button
-                                type="submit"
-                                className="min-h-[38px] px-4 rounded-lg bg-[#0F766E] text-white text-xs font-bold cursor-pointer"
-                              >
-                                สร้างชั้น
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setAddingFloorOpen(false)}
-                                className="w-9 h-9 rounded-lg hover:bg-teal-100 text-slate-600 flex items-center justify-center cursor-pointer"
-                              >
-                                <X className="w-4 h-4" />
-                              </button>
-                            </form>
-                          )}
-
-                          {/* Floor Cards List */}
-                          {floorSections.length === 0 ? (
-                            <div className="rounded-xl bg-slate-50 border border-dashed border-slate-200 p-6 text-center space-y-2">
-                              <p className="text-xs font-semibold text-slate-600">
-                                ยังไม่มีข้อมูลชั้นและห้องในตึกนี้
-                              </p>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setNewFloorDraft("ชั้น 1");
-                                  setAddingFloorOpen(true);
-                                }}
-                                className="min-h-[36px] px-4 rounded-xl bg-teal-50 hover:bg-teal-100 border border-teal-200 text-xs font-bold text-[#0F766E] inline-flex items-center gap-1.5 cursor-pointer"
-                              >
-                                <Plus className="w-3.5 h-3.5" />
-                                <span>เริ่มเพิ่มชั้น 1</span>
-                              </button>
-                            </div>
-                          ) : (
-                            <div className="space-y-3">
-                              {floorSections.map(({ floor, items }) => {
-                                return (
-                                  <div
-                                    key={floor}
-                                    className="rounded-2xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2.5"
-                                  >
-                                    <div className="flex items-center justify-between gap-2">
-                                      <div className="flex items-center gap-2">
-                                        <span className="px-2.5 py-1 rounded-lg bg-[#0F766E] text-white text-xs font-bold">
-                                          {floor}
-                                        </span>
-                                        <span className="text-xs font-semibold text-slate-500">
-                                          {items.length} ห้อง/แผนก
-                                        </span>
-                                      </div>
-                                    </div>
-
-                                    {/* Distinct Room / Department Tags */}
-                                    <div className="flex flex-wrap gap-1.5">
-                                      {items.length === 0 ? (
-                                        <span className="text-xs text-slate-400 italic">
-                                          ยังไม่มีห้อง/แผนกในชั้นนี้
-                                        </span>
-                                      ) : (
-                                        items.map((dept) => (
-                                          <div
-                                            key={dept.id}
-                                            className="inline-flex items-center gap-1 pl-2.5 pr-1 py-1 rounded-xl bg-white border border-teal-200/90 text-xs font-bold text-slate-800 shadow-2xs"
-                                          >
-                                            <button
-                                              type="button"
-                                              onClick={() =>
-                                                setDeptModal({
-                                                  id: dept.id,
-                                                  node_id: dept.node_id,
-                                                  category_id:
-                                                    dept.category_id ?? null,
-                                                  name: dept.name,
-                                                  floor: dept.floor || floor,
-                                                  schedule:
-                                                    parseOperatingSchedule(
-                                                      dept.operating_hours || ""
-                                                    ),
-                                                  phone: dept.phone || "",
-                                                  keywords: dept.keywords || "",
-                                                })
-                                              }
-                                              title="คลิกเพื่อแก้ไขเวลาทำการ/เบอร์โทร/คำค้นหา"
-                                              className="hover:text-[#0F766E] transition-colors cursor-pointer text-left"
-                                            >
-                                              {dept.name}
-                                            </button>
-                                            <button
-                                              type="button"
-                                              onClick={() =>
-                                                requestDeleteTarget({
-                                                  kind: "department",
-                                                  id: dept.id,
-                                                  label: `${dept.name} (${floor})`,
-                                                })
-                                              }
-                                              aria-label={`ลบ ${dept.name}`}
-                                              className="w-5 h-5 rounded-md hover:bg-rose-50 text-slate-400 hover:text-[#BE123C] flex items-center justify-center cursor-pointer"
-                                            >
-                                              <X className="w-3 h-3" />
-                                            </button>
-                                          </div>
-                                        ))
-                                      )}
-                                    </div>
-
-                                    <button
-                                      type="button"
-                                      onClick={() => setViewingFloor(floor)}
-                                      className="flex min-h-[38px] w-full items-center justify-between gap-2 rounded-xl border border-teal-200 bg-white px-3 text-left text-xs font-semibold text-[#0F766E] transition-colors hover:border-teal-300 hover:bg-teal-50"
-                                    >
-                                      <span className="inline-flex items-center gap-2">
-                                        <Eye className="h-4 w-4" />
-                                        ดูข้อมูล{floor}
-                                      </span>
-                                      <span className="text-[11px] text-slate-500">
-                                        {items.length} ห้อง/แผนก
-                                      </span>
-                                    </button>
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          )}
-                        </div>
-
-                        {/* Service Status Selector */}
-                        <div className="space-y-2 pt-2 border-t border-slate-100">
-                          <div className="flex items-center justify-between">
-                            <h3 className="font-heading text-sm font-bold text-[#0F172A]">
-                              สถานะบริการปัจจุบัน
-                            </h3>
-                            {updatingStatusId === selectedBuilding.id && (
-                              <Loader2 className="w-4 h-4 animate-spin text-[#0F766E]" />
-                            )}
-                          </div>
-                          <div className="grid grid-cols-3 gap-2">
-                            {SERVICE_STATUS_OPTIONS.map((opt) => {
-                              const active =
-                                (selectedBuilding.service_status || "open") ===
-                                opt.value;
-                              return (
-                                <button
-                                  key={opt.value}
-                                  type="button"
-                                  disabled={
-                                    updatingStatusId === selectedBuilding.id
-                                  }
-                                  onClick={() =>
-                                    handleQuickStatusChange(
-                                      selectedBuilding,
-                                      opt.value
-                                    )
-                                  }
-                                  className={`min-h-[40px] px-2.5 py-2 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${active
-                                      ? `${opt.pillCls} ring-2 ring-offset-1 ring-teal-500/20`
-                                      : "bg-white border-slate-200 text-slate-600 hover:bg-slate-50"
-                                    }`}
-                                >
-                                  <span
-                                    className={`w-2 h-2 rounded-full shrink-0 ${opt.dotCls}`}
-                                  />
-                                  <span className="truncate">{opt.label}</span>
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </div>
                       </div>
-                    </div>
-                  ) : (
-                    <div className="rounded-2xl bg-white border border-slate-200 p-12 text-center text-slate-500 text-sm">
-                      เลือกอาคารจากรายการด้านซ้ายเพื่อดูและแก้ไขรูปภาพ ชั้น
-                      และห้อง/แผนก
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </>
+        )}
+
+        {/* ==================== VIEW 2: FULL-PAGE BUILDING EDITOR ==================== */}
+        {mode === "buildings" && editorOpen && (
+          <div className="space-y-5">
+            {/* Sticky Top Bar */}
+            <div className="sticky top-0 z-30 -mx-1 px-4 py-3 rounded-2xl bg-white/95 backdrop-blur-md border border-slate-200 shadow-sm flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditorOpen(false);
+                    setEditorIsNew(false);
+                  }}
+                  className="min-h-[38px] px-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+                >
+                  <ArrowLeft className="w-4 h-4" />
+                  <span>กลับหน้ารายชื่อตึก</span>
+                </button>
+                <div className="min-w-0">
+                  <h2 className="font-heading text-base sm:text-lg font-bold text-[#0F172A] truncate">
+                    {editorIsNew
+                      ? "เพิ่มตึกใหม่ลงฐานข้อมูลกลาง"
+                      : editorDraft.name.trim() ||
+                        selectedBuilding?.name ||
+                        "แก้ไขข้อมูลตึก"}
+                  </h2>
+                  {!editorIsNew && selectedBuilding && (
+                    <div className="flex items-center gap-2 mt-0.5">
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10.5px] font-bold border inline-flex items-center gap-1 ${
+                          placed3DNodeIds.has(selectedBuilding.id)
+                            ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                            : "bg-amber-50 text-amber-800 border-amber-200"
+                        }`}
+                      >
+                        <Box className="w-3 h-3" />
+                        <span>
+                          {placed3DNodeIds.has(selectedBuilding.id)
+                            ? "วางบนแผนที่ 3D แล้ว"
+                            : "ยังไม่วางบน 3D (ไปผูกได้ในหน้าแผนที่ 3D)"}
+                        </span>
+                      </span>
                     </div>
                   )}
                 </div>
               </div>
-            )}
-          </>
+
+              <div className="flex items-center gap-2 shrink-0">
+                {!editorIsNew && selectedBuilding && (
+                  <>
+                    <Link
+                      href={`/admin/map?focus_node=${selectedBuilding.id}`}
+                      className="min-h-[38px] px-3 rounded-xl bg-teal-50 hover:bg-teal-100 border border-teal-200 text-[#0F766E] text-xs font-bold inline-flex items-center gap-1.5"
+                    >
+                      <Box className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline">ดูบนแผนที่ 3D</span>
+                    </Link>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        requestDeleteTarget({
+                          kind: "building",
+                          id: selectedBuilding.id,
+                          label: selectedBuilding.name,
+                        });
+                      }}
+                      aria-label="ลบอาคาร"
+                      className="min-h-[38px] px-3 rounded-xl bg-rose-50 hover:bg-rose-100 border border-rose-200 text-[#BE123C] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline">ลบ</span>
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  onClick={() => handleSaveFullPageEditor()}
+                  disabled={isSavingEditor}
+                  className="min-h-[38px] px-5 rounded-xl bg-[#0F766E] hover:bg-[#115E59] disabled:opacity-60 text-white text-xs sm:text-sm font-bold inline-flex items-center gap-1.5 shadow-sm cursor-pointer"
+                >
+                  {isSavingEditor ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Save className="w-4 h-4" />
+                  )}
+                  <span>{editorIsNew ? "สร้างตึกใหม่" : "บันทึกข้อมูล"}</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Balanced 2-Column Desktop Editor Layout */}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+              {/* LEFT COLUMN: Basic Info Form + Service Status + Multi-Photo Gallery */}
+              <div className="lg:col-span-5 space-y-5">
+                <form
+                  onSubmit={handleSaveFullPageEditor}
+                  className="rounded-2xl bg-white border border-slate-200 p-5 shadow-xs space-y-4"
+                >
+                  <div className="flex items-center gap-2 pb-2 border-b border-slate-100">
+                    <Building2 className="w-4 h-4 text-[#0F766E]" />
+                    <h3 className="font-heading text-sm font-bold text-[#0F172A]">
+                      ข้อมูลพื้นฐานอาคาร
+                    </h3>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="block text-xs font-bold text-slate-700">
+                      ชื่ออาคาร <span className="text-[#BE123C]">*</span>
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={editorDraft.name}
+                      onChange={(e) =>
+                        setEditorDraft((prev) => ({
+                          ...prev,
+                          name: e.target.value,
+                        }))
+                      }
+                      placeholder="เช่น อาคารผู้ป่วยนอกและอุบัติเหตุฉุกเฉิน"
+                      className="w-full min-h-[42px] px-3.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:border-[#0F766E] focus:ring-2 focus:ring-[#0F766E]/20"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <label className="block text-xs font-bold text-slate-700">
+                        รหัสอาคาร
+                      </label>
+                      <input
+                        type="text"
+                        value={editorDraft.building_code}
+                        onChange={(e) =>
+                          setEditorDraft((prev) => ({
+                            ...prev,
+                            building_code: e.target.value,
+                          }))
+                        }
+                        placeholder="เช่น BLD-01"
+                        className="w-full min-h-[40px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:border-[#0F766E]"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="block text-xs font-bold text-slate-700">
+                        ป้ายชื่อย่อ
+                      </label>
+                      <input
+                        type="text"
+                        value={editorDraft.badge_label}
+                        onChange={(e) =>
+                          setEditorDraft((prev) => ({
+                            ...prev,
+                            badge_label: e.target.value,
+                          }))
+                        }
+                        placeholder="เช่น ฉุกเฉิน ER"
+                        className="w-full min-h-[40px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:border-[#0F766E]"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <label className="block text-xs font-bold text-slate-700">
+                        หมวดหมู่ตึก
+                      </label>
+                      <select
+                        value={
+                          editorDraft.category_id
+                            ? String(editorDraft.category_id)
+                            : ""
+                        }
+                        onChange={(e) =>
+                          setEditorDraft((prev) => ({
+                            ...prev,
+                            category_id: e.target.value
+                              ? Number(e.target.value)
+                              : null,
+                          }))
+                        }
+                        className="w-full min-h-[40px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:border-[#0F766E]"
+                      >
+                        <option value="">-- ไม่ระบุหมวดหมู่ --</option>
+                        {categories.map((cat) => (
+                          <option key={cat.id} value={String(cat.id)}>
+                            {cat.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="space-y-1">
+                      <label className="block text-xs font-bold text-slate-700">
+                        จำนวนชั้น / ช่วงชั้น
+                      </label>
+                      <input
+                        type="text"
+                        value={editorDraft.floor_range}
+                        onChange={(e) =>
+                          setEditorDraft((prev) => ({
+                            ...prev,
+                            floor_range: e.target.value,
+                          }))
+                        }
+                        placeholder="เช่น 1 - 10 หรือ G, 1 - 4"
+                        className="w-full min-h-[40px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:border-[#0F766E]"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Service Status Selector */}
+                  <div className="space-y-1.5">
+                    <label className="block text-xs font-bold text-slate-700">
+                      สถานะบริการปัจจุบัน
+                    </label>
+                    <div className="grid grid-cols-3 gap-2">
+                      {SERVICE_STATUS_OPTIONS.map((opt) => {
+                        const active = editorDraft.service_status === opt.value;
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            onClick={() =>
+                              setEditorDraft((prev) => ({
+                                ...prev,
+                                service_status: opt.value,
+                              }))
+                            }
+                            className={`min-h-[40px] px-2.5 py-2 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                              active
+                                ? `${opt.pillCls} ring-2 ring-offset-1 ring-teal-500/20`
+                                : "bg-white border-slate-200 text-slate-600 hover:bg-slate-50"
+                            }`}
+                          >
+                            <span
+                              className={`w-2 h-2 rounded-full shrink-0 ${opt.dotCls}`}
+                            />
+                            <span className="truncate">{opt.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="block text-xs font-bold text-slate-700">
+                      คำค้นหาเพิ่มเติม (Keywords)
+                    </label>
+                    <input
+                      type="text"
+                      value={editorDraft.keywords}
+                      onChange={(e) =>
+                        setEditorDraft((prev) => ({
+                          ...prev,
+                          keywords: e.target.value,
+                        }))
+                      }
+                      placeholder="เช่น OPD, รับยา, การเงิน, เอกซเรย์ (คั่นด้วยจุลภาค)"
+                      className="w-full min-h-[40px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:border-[#0F766E]"
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="block text-xs font-bold text-slate-700">
+                      คำแนะนำการเดินภายในอาคาร
+                    </label>
+                    <textarea
+                      rows={3}
+                      value={editorDraft.indoor_guide}
+                      onChange={(e) =>
+                        setEditorDraft((prev) => ({
+                          ...prev,
+                          indoor_guide: e.target.value,
+                        }))
+                      }
+                      placeholder="อธิบายจุดเข้า-ออก ลิฟต์ หรือข้อมูลสำคัญสำหรับผู้มาใช้บริการ..."
+                      className="w-full p-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:border-[#0F766E]"
+                    />
+                  </div>
+                </form>
+
+                {/* MULTI-PHOTO GALLERY MANAGER */}
+                {!editorIsNew && selectedBuilding ? (
+                  <div className="rounded-2xl bg-white border border-slate-200 p-5 shadow-xs space-y-3">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <span className="text-sm font-bold text-[#0F172A] inline-flex items-center gap-1.5">
+                        <ImageIcon className="w-4 h-4 text-[#0F766E]" />
+                        <span>รูปภาพอาคาร ({selectedImages.length} รูป)</span>
+                      </span>
+
+                      <div className="flex items-center gap-2">
+                        <label className="min-h-[34px] px-3 rounded-xl bg-teal-50 hover:bg-teal-100 border border-teal-200 text-xs font-bold text-[#0F766E] inline-flex items-center gap-1.5 cursor-pointer">
+                          <Camera className="w-3.5 h-3.5" />
+                          <span>ถ่ายรูป</span>
+                          <input
+                            type="file"
+                            accept="image/*"
+                            capture="environment"
+                            className="hidden"
+                            disabled={Boolean(uploadProgressText)}
+                            onChange={(e) => {
+                              handleUploadMultiplePhotos(
+                                selectedBuilding,
+                                e.target.files
+                              );
+                              e.target.value = "";
+                            }}
+                          />
+                        </label>
+                        <label className="min-h-[34px] px-3 rounded-xl bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer">
+                          {uploadProgressText ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Upload className="w-3.5 h-3.5" />
+                          )}
+                          <span>{uploadProgressText || "เพิ่มหลายรูป"}</span>
+                          <input
+                            type="file"
+                            accept="image/*"
+                            multiple
+                            className="hidden"
+                            disabled={Boolean(uploadProgressText)}
+                            onChange={(e) => {
+                              handleUploadMultiplePhotos(
+                                selectedBuilding,
+                                e.target.files
+                              );
+                              e.target.value = "";
+                            }}
+                          />
+                        </label>
+                      </div>
+                    </div>
+
+                    <div className="relative rounded-2xl overflow-hidden bg-slate-100 border border-slate-200 aspect-[16/9] max-h-[240px] w-full flex items-center justify-center">
+                      {selectedImages[activePhotoIndex] ? (
+                        <>
+                          {/* eslint-disable-next-line @next/next/no-img-element */}
+                          <img
+                            src={selectedImages[activePhotoIndex]}
+                            alt={selectedBuilding.name}
+                            className="w-full h-full object-cover"
+                          />
+                          <div className="absolute top-2.5 left-2.5 px-2.5 py-1 rounded-full bg-slate-900/75 text-white text-[11px] font-bold backdrop-blur-xs">
+                            {activePhotoIndex === 0
+                              ? `รูปปก (${activePhotoIndex + 1}/${selectedImages.length})`
+                              : `รูปที่ ${activePhotoIndex + 1}/${selectedImages.length}`}
+                          </div>
+                          <div className="absolute bottom-2.5 right-2.5 flex items-center gap-1.5">
+                            {activePhotoIndex !== 0 && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleSetCoverPhoto(
+                                    selectedBuilding,
+                                    selectedImages[activePhotoIndex]
+                                  )
+                                }
+                                className="h-8 px-2.5 rounded-lg bg-white/90 hover:bg-white text-slate-800 text-[11px] font-bold inline-flex items-center gap-1 shadow-xs cursor-pointer"
+                              >
+                                <Star className="w-3.5 h-3.5 text-amber-500" />
+                                <span>ตั้งเป็นรูปปก</span>
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleRemovePhoto(
+                                  selectedBuilding,
+                                  selectedImages[activePhotoIndex]
+                                )
+                              }
+                              className="h-8 px-2.5 rounded-lg bg-rose-600/90 hover:bg-rose-600 text-white text-[11px] font-bold inline-flex items-center gap-1 shadow-xs cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              <span>ลบรูปนี้</span>
+                            </button>
+                          </div>
+                        </>
+                      ) : (
+                        <div className="flex flex-col items-center gap-1.5 text-slate-400">
+                          <ImageIcon className="w-8 h-8" />
+                          <span className="text-xs font-medium">
+                            ยังไม่มีรูปภาพอาคาร
+                          </span>
+                        </div>
+                      )}
+                    </div>
+
+                    {selectedImages.length > 1 && (
+                      <div className="flex items-center gap-2 overflow-x-auto pb-1">
+                        {selectedImages.map((url, idx) => (
+                          <button
+                            key={`${url}-${idx}`}
+                            type="button"
+                            onClick={() => setActivePhotoIndex(idx)}
+                            className={`relative w-16 h-12 rounded-xl overflow-hidden border-2 shrink-0 cursor-pointer transition-all ${idx === activePhotoIndex
+                                ? "border-[#0F766E] ring-2 ring-teal-500/20"
+                                : "border-slate-200 opacity-75 hover:opacity-100"
+                              }`}
+                          >
+                            {/* eslint-disable-next-line @next/next/no-img-element */}
+                            <img
+                              src={url}
+                              alt={`รูปที่ ${idx + 1}`}
+                              className="w-full h-full object-cover"
+                            />
+                            {idx === 0 && (
+                              <span className="absolute bottom-0 inset-x-0 bg-[#0F766E]/85 text-white text-[9px] font-bold text-center">
+                                ปก
+                              </span>
+                            )}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="rounded-2xl bg-slate-50 border border-dashed border-slate-300 p-5 text-center text-xs text-slate-600">
+                    กดปุ่ม &ldquo;สร้างตึกใหม่&rdquo; ด้านบนเพื่อบันทึกอาคารก่อน แล้วจึงอัปโหลดรูปภาพอาคารได้
+                  </div>
+                )}
+              </div>
+
+              {/* RIGHT COLUMN: Spacious Floor-by-Floor Rooms & Departments Manager */}
+              <div className="lg:col-span-7 space-y-4">
+                {!editorIsNew && selectedBuilding ? (
+                  <div className="rounded-2xl bg-white border border-slate-200 p-5 shadow-xs space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
+                      <div className="flex items-center gap-2">
+                        <Stethoscope className="w-4 h-4 text-[#0F766E]" />
+                        <h3 className="font-heading text-base font-bold text-[#0F172A]">
+                          แผนกและห้องตรวจแยกตามชั้น ({selectedBuildingDeptsCount} แผนก)
+                        </h3>
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAddingFloorOpen((v) => !v);
+                            if (!newFloorDraft) {
+                              setNewFloorDraft(
+                                `ชั้น ${floorSections.length + 1}`
+                              );
+                            }
+                          }}
+                          className="min-h-[38px] px-3.5 rounded-xl bg-teal-50 hover:bg-teal-100 border border-teal-200 text-[#0F766E] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Plus className="w-4 h-4" />
+                          <span>เพิ่มชั้น</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setDeptModal({
+                              id: null,
+                              node_id: selectedBuilding.id,
+                              category_id: selectedBuilding.category_id ?? null,
+                              name: "",
+                              floor: floorSections[0]?.floor || "ชั้น 1",
+                              schedule: parseOperatingSchedule(""),
+                              phone: "",
+                              keywords: "",
+                            })
+                          }
+                          className="min-h-[38px] px-3.5 rounded-xl bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Plus className="w-4 h-4" />
+                          <span>เพิ่มแผนก / ห้อง</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {addingFloorOpen && (
+                      <form
+                        onSubmit={handleAddFloorCard}
+                        className="rounded-xl bg-teal-50/70 border border-teal-200 p-3 flex items-center gap-2"
+                      >
+                        <input
+                          type="text"
+                          value={newFloorDraft}
+                          onChange={(e) => setNewFloorDraft(e.target.value)}
+                          placeholder="ระบุชื่อชั้น เช่น ชั้น G, ชั้น 1, ชั้น 2"
+                          className="flex-1 min-h-[40px] px-3 rounded-xl bg-white border border-teal-200 text-sm focus:outline-none focus:border-[#0F766E]"
+                          autoFocus
+                        />
+                        <button
+                          type="submit"
+                          className="min-h-[40px] px-4 rounded-xl bg-[#0F766E] text-white text-xs font-bold cursor-pointer"
+                        >
+                          สร้างชั้น
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setAddingFloorOpen(false)}
+                          className="w-9 h-9 rounded-xl hover:bg-teal-100 text-slate-600 flex items-center justify-center cursor-pointer"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </form>
+                    )}
+
+                    {floorSections.length === 0 ? (
+                      <div className="rounded-2xl bg-slate-50 border border-dashed border-slate-200 p-10 text-center space-y-3">
+                        <Stethoscope className="w-8 h-8 text-slate-300 mx-auto" />
+                        <p className="text-sm font-bold text-slate-700">
+                          ยังไม่มีข้อมูลชั้นและห้องตรวจในอาคารนี้
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setNewFloorDraft("ชั้น 1");
+                            setAddingFloorOpen(true);
+                          }}
+                          className="min-h-[40px] px-4 rounded-xl bg-teal-50 hover:bg-teal-100 border border-teal-200 text-xs font-bold text-[#0F766E] inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Plus className="w-4 h-4" />
+                          <span>เริ่มเพิ่มชั้น 1</span>
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="space-y-3.5">
+                        {floorSections.map(({ floor, items }) => (
+                          <div
+                            key={floor}
+                            className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 space-y-3"
+                          >
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                              <div className="flex items-center gap-2">
+                                <span className="px-3 py-1 rounded-lg bg-[#0F766E] text-white text-xs font-bold">
+                                  {floor}
+                                </span>
+                                <span className="text-xs font-semibold text-slate-500">
+                                  {items.length} ห้อง/แผนก
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setDeptModal({
+                                      id: null,
+                                      node_id: selectedBuilding.id,
+                                      category_id:
+                                        selectedBuilding.category_id ?? null,
+                                      name: "",
+                                      floor,
+                                      schedule: parseOperatingSchedule(""),
+                                      phone: "",
+                                      keywords: "",
+                                    })
+                                  }
+                                  className="min-h-[32px] px-2.5 rounded-lg bg-white hover:bg-teal-50 border border-teal-200 text-[#0F766E] text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <Plus className="w-3.5 h-3.5" />
+                                  <span>เพิ่มห้องใน{floor}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setViewingFloor(floor)}
+                                  className="min-h-[32px] px-2.5 rounded-lg bg-white hover:bg-slate-100 border border-slate-200 text-slate-600 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <Eye className="w-3.5 h-3.5" />
+                                  <span>ดูรายละเอียด</span>
+                                </button>
+                              </div>
+                            </div>
+
+                            <div className="flex flex-wrap gap-2">
+                              {items.length === 0 ? (
+                                <span className="text-xs text-slate-400 italic">
+                                  ยังไม่มีห้อง/แผนกในชั้นนี้
+                                </span>
+                              ) : (
+                                items.map((dept) => (
+                                  <div
+                                    key={dept.id}
+                                    className="inline-flex items-center gap-1.5 pl-3 pr-1.5 py-1.5 rounded-xl bg-white border border-teal-200/90 text-xs font-bold text-slate-800 shadow-2xs"
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setDeptModal({
+                                          id: dept.id,
+                                          node_id: dept.node_id,
+                                          category_id: dept.category_id ?? null,
+                                          name: dept.name,
+                                          floor: dept.floor || floor,
+                                          schedule: parseOperatingSchedule(
+                                            dept.operating_hours || ""
+                                          ),
+                                          phone: dept.phone || "",
+                                          keywords: dept.keywords || "",
+                                        })
+                                      }
+                                      title="คลิกเพื่อแก้ไขเวลาทำการ/เบอร์โทร/คำค้นหา"
+                                      className="hover:text-[#0F766E] transition-colors cursor-pointer text-left"
+                                    >
+                                      {dept.name}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        requestDeleteTarget({
+                                          kind: "department",
+                                          id: dept.id,
+                                          label: `${dept.name} (${floor})`,
+                                        })
+                                      }
+                                      aria-label={`ลบ ${dept.name}`}
+                                      className="w-5 h-5 rounded-md hover:bg-rose-50 text-slate-400 hover:text-[#BE123C] flex items-center justify-center cursor-pointer"
+                                    >
+                                      <X className="w-3 h-3" />
+                                    </button>
+                                  </div>
+                                ))
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="rounded-2xl bg-white border border-dashed border-slate-300 p-12 text-center space-y-2.5">
+                    <Stethoscope className="w-10 h-10 text-slate-300 mx-auto" />
+                    <p className="text-sm font-bold text-slate-700">
+                      เพิ่มแผนกและห้องตรวจรายชั้นได้ทันทีหลังสร้างตึก
+                    </p>
+                    <p className="text-xs text-slate-500 max-w-md mx-auto">
+                      กรอกชื่ออาคารทางด้านซ้ายแล้วกด &ldquo;สร้างตึกใหม่&rdquo; ระบบจะบันทึกลงฐานข้อมูลกลางทันทีโดยยังไม่จำเป็นต้องมีรูปทรง 3D ก่อน (สามารถนำไปผูกในหน้าแก้ไขแผนที่ 3D ภายหลังได้)
+                    </p>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
         )}
 
         {/* ==================== SERVICE POINTS SUB-MODE ==================== */}
@@ -2367,6 +2769,16 @@ export default function AdminBuildingsWorkspacePage() {
               ))}
             </div>
           </section>
+        )}
+
+        {/* ==================== QUICK MENU BUTTONS SUB-MODE ==================== */}
+        {mode === "quick_menus" && (
+          <QuickMenuManager
+            buildings={buildings}
+            quickMenus={quickMenus}
+            onReload={loadAll}
+            showToast={showToast}
+          />
         )}
       </div>
 
