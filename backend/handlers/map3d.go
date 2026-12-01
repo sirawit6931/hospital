@@ -72,20 +72,32 @@ type CustomMapElement struct {
 	PolygonRing [][2]float64 `json:"polygon_ring,omitempty"`
 }
 
-// Map3DOverridesPayload stores all admin 3D building edits, added wings, and campus elements.
+// WalkwayLineOverride represents an edited or newly drawn covered walkway (orange corridor) polyline.
+type WalkwayLineOverride struct {
+	ID          string       `json:"id"`
+	Name        string       `json:"name"`
+	WidthM      float64      `json:"width_m,omitempty"`
+	Coordinates [][2]float64 `json:"coordinates"` // [lng, lat] pairs
+}
+
+// Map3DOverridesPayload stores all admin 3D building edits, added wings, campus elements, and walkway lines.
 type Map3DOverridesPayload struct {
-	Overrides        map[string]Building3DOverride `json:"overrides"`
-	CustomParts      []Custom3DPart                `json:"custom_parts"`
-	CustomElements   []CustomMapElement            `json:"custom_elements,omitempty"`
-	HiddenElementIDs []string                      `json:"hidden_element_ids,omitempty"`
+	Overrides            map[string]Building3DOverride `json:"overrides"`
+	CustomParts          []Custom3DPart                `json:"custom_parts"`
+	CustomElements       []CustomMapElement            `json:"custom_elements,omitempty"`
+	HiddenElementIDs     []string                      `json:"hidden_element_ids,omitempty"`
+	WalkwayLines         []WalkwayLineOverride         `json:"walkway_lines,omitempty"`
+	HiddenWalkwayLineIDs []string                      `json:"hidden_walkway_line_ids,omitempty"`
 }
 
 func defaultMap3DPayload() Map3DOverridesPayload {
 	return Map3DOverridesPayload{
-		Overrides:        map[string]Building3DOverride{},
-		CustomParts:      []Custom3DPart{},
-		CustomElements:   []CustomMapElement{},
-		HiddenElementIDs: []string{},
+		Overrides:            map[string]Building3DOverride{},
+		CustomParts:          []Custom3DPart{},
+		CustomElements:       []CustomMapElement{},
+		HiddenElementIDs:     []string{},
+		WalkwayLines:         []WalkwayLineOverride{},
+		HiddenWalkwayLineIDs: []string{},
 	}
 }
 
@@ -122,6 +134,12 @@ func readMap3DPayloadUnlocked(versionID uint) (Map3DOverridesPayload, error) {
 		}
 		if payload.HiddenElementIDs == nil {
 			payload.HiddenElementIDs = []string{}
+		}
+		if payload.WalkwayLines == nil {
+			payload.WalkwayLines = []WalkwayLineOverride{}
+		}
+		if payload.HiddenWalkwayLineIDs == nil {
+			payload.HiddenWalkwayLineIDs = []string{}
 		}
 		return payload, nil
 	}
@@ -182,10 +200,12 @@ func cloneMap3DOverridesFile(srcVersionID, dstVersionID uint, oldToNewNodeID map
 	}
 
 	return writeMap3DPayloadUnlocked(map3DVersionFilePath(dstVersionID), Map3DOverridesPayload{
-		Overrides:        clonedOverrides,
-		CustomParts:      clonedParts,
-		CustomElements:   payload.CustomElements,
-		HiddenElementIDs: payload.HiddenElementIDs,
+		Overrides:            clonedOverrides,
+		CustomParts:          clonedParts,
+		CustomElements:       payload.CustomElements,
+		HiddenElementIDs:     payload.HiddenElementIDs,
+		WalkwayLines:         payload.WalkwayLines,
+		HiddenWalkwayLineIDs: payload.HiddenWalkwayLineIDs,
 	})
 }
 
@@ -246,6 +266,12 @@ func SaveMap3DOverrides(c *gin.Context) {
 	}
 	if payload.HiddenElementIDs == nil {
 		payload.HiddenElementIDs = []string{}
+	}
+	if payload.WalkwayLines == nil {
+		payload.WalkwayLines = []WalkwayLineOverride{}
+	}
+	if payload.HiddenWalkwayLineIDs == nil {
+		payload.HiddenWalkwayLineIDs = []string{}
 	}
 
 	map3DMu.Lock()

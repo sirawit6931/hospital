@@ -43,6 +43,19 @@ function bearingToThaiCardinal(bearing: number): string {
   return "ทิศตะวันตกเฉียงเหนือ";
 }
 
+function bearingToEnglishCardinal(bearing: number): string {
+  if (bearing >= 337.5 || bearing < 22.5) return "north";
+  if (bearing < 67.5) return "northeast";
+  if (bearing < 112.5) return "east";
+  if (bearing < 157.5) return "southeast";
+  if (bearing < 202.5) return "south";
+  if (bearing < 247.5) return "southwest";
+  if (bearing < 292.5) return "west";
+  return "northwest";
+}
+
+export type NavigationLang = "th" | "en";
+
 function classifyTurnAngle(
   prevBearing: number,
   nextBearing: number
@@ -78,10 +91,16 @@ export function computeCumulativeDistances(
  * Builds structured turn-by-turn navigation steps with exact distance triggers along the route polyline.
  */
 export function buildActiveNavigationSteps(
-  route: RouteResponse | null
+  route: RouteResponse | null,
+  lang: NavigationLang = "th",
+  targetNameOverride?: string
 ): NavigationStep[] {
   const pts = route?.path ?? [];
-  const targetName = route?.target_building?.name || "อาคารปลายทาง";
+  const isEn = lang === "en";
+  const targetName =
+    targetNameOverride ||
+    route?.target_building?.name ||
+    (isEn ? "your destination" : "อาคารปลายทาง");
 
   if (pts.length === 0) return [];
   if (pts.length === 1) {
@@ -89,8 +108,10 @@ export function buildActiveNavigationSteps(
       {
         index: 0,
         direction: "arrive",
-        title: `ถึงจุดหมาย ${targetName}`,
-        instruction: `คุณอยู่บริเวณ ${targetName} แล้ว`,
+        title: isEn ? `Arrived at ${targetName}` : `ถึงจุดหมาย ${targetName}`,
+        instruction: isEn
+          ? `You are at ${targetName}`
+          : `คุณอยู่บริเวณ ${targetName} แล้ว`,
         startDistanceM: 0,
         turnDistanceM: 0,
         segmentLengthM: 0,
@@ -160,19 +181,36 @@ export function buildActiveNavigationSteps(
     const nextDist =
       m < maneuvers.length - 1 ? maneuvers[m + 1].distAtPoint : totalLen;
     const segLen = Math.max(0, nextDist - curr.distAtPoint);
-    const cardinal = bearingToThaiCardinal(curr.bearingAfter);
-
-    let title = "เดินตรงไปตามทางเดิน";
-    let instruction = `เดินตรงไปทาง${cardinal}`;
-    if (curr.direction === "left") {
-      title = "เลี้ยวซ้าย";
-      instruction = `เลี้ยวซ้าย มุ่งหน้าไปทาง${cardinal}`;
-    } else if (curr.direction === "right") {
-      title = "เลี้ยวขวา";
-      instruction = `เลี้ยวขวา มุ่งหน้าไปทาง${cardinal}`;
-    } else if (m === 0) {
-      title = "เดินตรงไปข้างหน้า";
-      instruction = `มุ่งหน้าไปทาง${cardinal} ตามทางเดินในโรงพยาบาล`;
+    let title: string;
+    let instruction: string;
+    if (isEn) {
+      const cardinal = bearingToEnglishCardinal(curr.bearingAfter);
+      title = "Continue straight";
+      instruction = `Walk straight heading ${cardinal}`;
+      if (curr.direction === "left") {
+        title = "Turn left";
+        instruction = `Turn left, heading ${cardinal}`;
+      } else if (curr.direction === "right") {
+        title = "Turn right";
+        instruction = `Turn right, heading ${cardinal}`;
+      } else if (m === 0) {
+        title = "Head straight ahead";
+        instruction = `Head ${cardinal} along the hospital walkway`;
+      }
+    } else {
+      const cardinal = bearingToThaiCardinal(curr.bearingAfter);
+      title = "เดินตรงไปตามทางเดิน";
+      instruction = `เดินตรงไปทาง${cardinal}`;
+      if (curr.direction === "left") {
+        title = "เลี้ยวซ้าย";
+        instruction = `เลี้ยวซ้าย มุ่งหน้าไปทาง${cardinal}`;
+      } else if (curr.direction === "right") {
+        title = "เลี้ยวขวา";
+        instruction = `เลี้ยวขวา มุ่งหน้าไปทาง${cardinal}`;
+      } else if (m === 0) {
+        title = "เดินตรงไปข้างหน้า";
+        instruction = `มุ่งหน้าไปทาง${cardinal} ตามทางเดินในโรงพยาบาล`;
+      }
     }
 
     steps.push({
@@ -192,8 +230,10 @@ export function buildActiveNavigationSteps(
   steps.push({
     index: steps.length,
     direction: "arrive",
-    title: `ถึงจุดหมาย ${targetName}`,
-    instruction: `ถึงบริเวณ ${targetName} แล้ว`,
+    title: isEn ? `Arrived at ${targetName}` : `ถึงจุดหมาย ${targetName}`,
+    instruction: isEn
+      ? `You have arrived at ${targetName}`
+      : `ถึงบริเวณ ${targetName} แล้ว`,
     startDistanceM: totalLen,
     turnDistanceM: totalLen,
     segmentLengthM: 0,
@@ -353,6 +393,17 @@ export function computeRouteProgress(
  * Speaks a Thai turn-by-turn instruction using the browser Web Speech API (`th-TH`).
  */
 export function speakThaiNavigation(text: string, enabled: boolean): void {
+  speakNavigation(text, enabled, "th");
+}
+
+/**
+ * Speaks a turn-by-turn instruction in the selected language (`th-TH` or `en-US`).
+ */
+export function speakNavigation(
+  text: string,
+  enabled: boolean,
+  lang: NavigationLang = "th"
+): void {
   if (!enabled || typeof window === "undefined" || !("speechSynthesis" in window)) {
     return;
   }
@@ -364,16 +415,18 @@ export function speakThaiNavigation(text: string, enabled: boolean): void {
     synth.cancel();
 
     const utterance = new SpeechSynthesisUtterance(clean);
-    utterance.lang = "th-TH";
+    const speechLang = lang === "en" ? "en-US" : "th-TH";
+    utterance.lang = speechLang;
     utterance.rate = 1.0;
     utterance.pitch = 1.0;
 
     const voices = synth.getVoices();
-    const thaiVoice = voices.find((v) =>
-      v.lang.toLowerCase().startsWith("th")
-    );
-    if (thaiVoice) {
-      utterance.voice = thaiVoice;
+    const prefix = lang === "en" ? "en" : "th";
+    const matchedVoice =
+      voices.find((v) => v.lang.toLowerCase() === speechLang.toLowerCase()) ||
+      voices.find((v) => v.lang.toLowerCase().startsWith(prefix));
+    if (matchedVoice) {
+      utterance.voice = matchedVoice;
     }
 
     synth.speak(utterance);

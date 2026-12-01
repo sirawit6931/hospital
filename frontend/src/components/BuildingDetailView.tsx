@@ -28,8 +28,19 @@ import {
   calculateDistanceMeters,
   classifyBuilding,
   extractDepartmentItems,
-  formatDistanceAndTime,
 } from "@/lib/hospital";
+import { useLanguage } from "@/contexts/LanguageContext";
+import {
+  formatDistanceAndTimeLocalized,
+  formatFloorCount,
+  getBuildingName,
+  getDepartmentName,
+  translateFloor,
+  translateHours,
+  translateMultiline,
+  translateText,
+  type TranslationLang,
+} from "@/lib/hospitalTranslations";
 
 interface BuildingDetailViewProps {
   building: MapNode;
@@ -40,7 +51,7 @@ interface BuildingDetailViewProps {
   onClose: () => void;
 }
 
-function shortFloorLabel(raw: string): string {
+function shortFloorKey(raw: string): string {
   const cleaned = (raw || "").replace(/^ชั้น\s*/i, "").trim();
   return cleaned ? `ชั้น ${cleaned}` : "ทั่วไป";
 }
@@ -53,17 +64,26 @@ function floorSortOrder(label: string): number {
   return m ? parseInt(m[0], 10) : 999;
 }
 
-function groupDepartmentsByFloor(depts: Department[]) {
+function groupDepartmentsByFloor(depts: Department[], lang: TranslationLang) {
   const map = new Map<string, Department[]>();
   for (const d of depts) {
-    const key = shortFloorLabel(d.floor);
+    const key = shortFloorKey(d.floor);
     const list = map.get(key) ?? [];
     list.push(d);
     map.set(key, list);
   }
   return Array.from(map.entries())
     .sort((a, b) => floorSortOrder(a[0]) - floorSortOrder(b[0]))
-    .map(([floor, items]) => ({ floor, items }));
+    .map(([key, items]) => ({
+      key,
+      floor:
+        lang === "en"
+          ? key === "ทั่วไป"
+            ? "General"
+            : translateFloor(key, lang)
+          : key,
+      items,
+    }));
 }
 
 export default function BuildingDetailView({
@@ -74,16 +94,19 @@ export default function BuildingDetailView({
   onBack,
   onClose,
 }: BuildingDetailViewProps) {
+  const { lang, t } = useLanguage();
   const [activeIdx, setActiveIdx] = useState(0);
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const [copiedShare, setCopiedShare] = useState(false);
   const touchStartXRef = useRef<number | null>(null);
 
+  const buildingName = getBuildingName(building, lang);
   const images = useMemo(() => getBuildingImages(building), [building]);
   const badge = useMemo(
     () => classifyBuilding(building, categories),
     [building, categories]
   );
+  const subtitleText = badge.subtitle ? translateText(badge.subtitle, lang) : "";
 
   // Reset gallery index whenever user switches to another building
   useEffect(() => {
@@ -144,13 +167,19 @@ export default function BuildingDetailView({
   const handleShareBuilding = async () => {
     if (typeof window === "undefined") return;
     const shareUrl = `${window.location.origin}/?to=${building.id}`;
-    const shareTitle = `${building.name} — โรงพยาบาลสกลนคร`;
+    const shareTitle = t(
+      `${buildingName} — โรงพยาบาลสกลนคร`,
+      `${buildingName} — Sakon Nakhon Hospital`
+    );
 
     if (typeof navigator !== "undefined" && navigator.share) {
       try {
         await navigator.share({
           title: shareTitle,
-          text: `เส้นทางไป ${building.name} โรงพยาบาลสกลนคร`,
+          text: t(
+            `เส้นทางไป ${buildingName} โรงพยาบาลสกลนคร`,
+            `Directions to ${buildingName}, Sakon Nakhon Hospital`
+          ),
           url: shareUrl,
         });
         return;
@@ -170,11 +199,16 @@ export default function BuildingDetailView({
 
   const structuredDepts = building.departments ?? [];
   const floorGroups = useMemo(
-    () => groupDepartmentsByFloor(structuredDepts),
-    [structuredDepts]
+    () => groupDepartmentsByFloor(structuredDepts, lang),
+    [structuredDepts, lang]
   );
-  const fallbackKeywords =
-    structuredDepts.length === 0 ? extractDepartmentItems(building) : [];
+  const fallbackKeywords = useMemo(
+    () =>
+      structuredDepts.length === 0
+        ? extractDepartmentItems(building).map((kw) => translateText(kw, lang))
+        : [],
+    [structuredDepts.length, building, lang]
+  );
 
   const approxDistance = calculateDistanceMeters(
     originCoords[0],
@@ -182,25 +216,36 @@ export default function BuildingDetailView({
     building.lat,
     building.lng
   );
-  const { combinedLabel } = formatDistanceAndTime(approxDistance);
+  const { combinedLabel } = formatDistanceAndTimeLocalized(approxDistance, lang);
 
-  const badgeDisplayText =
+  const rawBadgeLabel =
     (building.badge_label || "").trim() || badge.badgeLabel;
+  const badgeDisplayText = /^\d+\s*ชั้น$/.test(rawBadgeLabel)
+    ? formatFloorCount(rawBadgeLabel, lang)
+    : translateText(rawBadgeLabel, lang);
+
+  const floorRangeLabel = building.floor_range
+    ? lang === "en"
+      ? /ชั้น/.test(building.floor_range)
+        ? formatFloorCount(building.floor_range, lang)
+        : translateFloor(building.floor_range, lang)
+      : `ชั้น ${building.floor_range}`
+    : "";
 
   const serviceStatus = building.service_status || "open";
   const statusBadge =
     serviceStatus === "open_24h"
       ? {
-          label: "เปิดบริการ 24 ชั่วโมง",
+          label: t("เปิดบริการ 24 ชั่วโมง", "Open 24 Hours"),
           cls: "text-[#BE123C] bg-rose-50 border-rose-200",
         }
       : serviceStatus === "maintenance"
       ? {
-          label: "ปิดปรับปรุง / ย้ายแผนก",
+          label: t("ปิดปรับปรุง / ย้ายแผนก", "Under Maintenance / Relocated"),
           cls: "text-amber-800 bg-amber-50 border-amber-200",
         }
       : {
-          label: "เปิดบริการ",
+          label: t("เปิดบริการ", "Open"),
           cls: "text-[#047857] bg-emerald-50 border-emerald-200",
         };
 
@@ -219,8 +264,8 @@ export default function BuildingDetailView({
               <button
                 type="button"
                 onClick={onBack}
-                aria-label="ย้อนกลับ"
-                title="ย้อนกลับ"
+                aria-label={t("ย้อนกลับ", "Back")}
+                title={t("ย้อนกลับ", "Back")}
                 className="pointer-events-auto w-9 h-9 rounded-full bg-white/90 hover:bg-white backdrop-blur-md border border-black/[0.08] shadow-sm text-slate-700 flex items-center justify-center transition-colors cursor-pointer"
               >
                 <ChevronLeft className="w-5 h-5" />
@@ -232,8 +277,8 @@ export default function BuildingDetailView({
             <button
               type="button"
               onClick={onClose}
-              aria-label="ปิดรายละเอียดอาคาร"
-              title="ปิด"
+              aria-label={t("ปิดรายละเอียดอาคาร", "Close building details")}
+              title={t("ปิด", "Close")}
               className="pointer-events-auto w-9 h-9 rounded-full bg-white/90 hover:bg-white backdrop-blur-md border border-black/[0.08] shadow-sm text-slate-700 flex items-center justify-center transition-colors cursor-pointer"
             >
               <X className="w-4 h-4" />
@@ -246,13 +291,19 @@ export default function BuildingDetailView({
               <button
                 type="button"
                 onClick={() => setLightboxOpen(true)}
-                aria-label={`ขยายดูรูปภาพ ${building.name}`}
+                aria-label={t(
+                  `ขยายดูรูปภาพ ${buildingName}`,
+                  `Enlarge photo of ${buildingName}`
+                )}
                 className="relative w-full h-full block group cursor-zoom-in"
               >
                 {/* eslint-disable-next-line @next/next/no-img-element */}
                 <img
                   src={images[safeIdx]}
-                  alt={`${building.name} รูปที่ ${safeIdx + 1}`}
+                  alt={t(
+                    `${buildingName} รูปที่ ${safeIdx + 1}`,
+                    `${buildingName} photo ${safeIdx + 1}`
+                  )}
                   className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
                 />
                 <div className="absolute inset-x-0 bottom-0 h-14 bg-gradient-to-t from-slate-950/45 to-transparent pointer-events-none" />
@@ -264,7 +315,7 @@ export default function BuildingDetailView({
                   <button
                     type="button"
                     onClick={handlePrevImage}
-                    aria-label="รูปก่อนหน้า"
+                    aria-label={t("รูปก่อนหน้า", "Previous photo")}
                     className="absolute left-2.5 top-1/2 -translate-y-1/2 z-20 w-8 h-8 rounded-full bg-white/90 hover:bg-white backdrop-blur-md shadow-md text-slate-800 flex items-center justify-center transition-colors cursor-pointer"
                   >
                     <ChevronLeft className="w-4 h-4" />
@@ -272,7 +323,7 @@ export default function BuildingDetailView({
                   <button
                     type="button"
                     onClick={handleNextImage}
-                    aria-label="รูปถัดไป"
+                    aria-label={t("รูปถัดไป", "Next photo")}
                     className="absolute right-2.5 top-1/2 -translate-y-1/2 z-20 w-8 h-8 rounded-full bg-white/90 hover:bg-white backdrop-blur-md shadow-md text-slate-800 flex items-center justify-center transition-colors cursor-pointer"
                   >
                     <ChevronRight className="w-4 h-4" />
@@ -290,8 +341,8 @@ export default function BuildingDetailView({
                 <button
                   type="button"
                   onClick={() => setLightboxOpen(true)}
-                  title="ดูภาพขนาดเต็ม"
-                  aria-label="ดูภาพขนาดเต็ม"
+                  title={t("ดูภาพขนาดเต็ม", "View full size")}
+                  aria-label={t("ดูภาพขนาดเต็ม", "View full size")}
                   className="w-7 h-7 rounded-full bg-slate-900/70 hover:bg-slate-900/90 backdrop-blur-xs text-white flex items-center justify-center cursor-pointer"
                 >
                   <Maximize2 className="w-3.5 h-3.5" />
@@ -306,10 +357,13 @@ export default function BuildingDetailView({
                   <ImageIcon className="w-5 h-5" />
                 </div>
                 <p className="text-[13px] font-semibold text-slate-600">
-                  ยังไม่มีรูปภาพอาคาร
+                  {t("ยังไม่มีรูปภาพอาคาร", "No building photos yet")}
                 </p>
                 <p className="text-[11px] text-slate-400 leading-snug max-w-[240px]">
-                  รองรับรูปภาพหน้าตึกและมุมต่างๆ (เพิ่มได้จากระบบหลังบ้าน)
+                  {t(
+                    "รองรับรูปภาพหน้าตึกและมุมต่างๆ (เพิ่มได้จากระบบหลังบ้าน)",
+                    "Supports exterior and multiple angles (can be added in Admin)"
+                  )}
                 </p>
               </div>
             </div>
@@ -324,7 +378,7 @@ export default function BuildingDetailView({
                 key={`${building.id}-hero-thumb-${idx}`}
                 type="button"
                 onClick={() => setActiveIdx(idx)}
-                aria-label={`ดูรูปที่ ${idx + 1}`}
+                aria-label={t(`ดูรูปที่ ${idx + 1}`, `View photo ${idx + 1}`)}
                 className={`relative w-16 h-12 rounded-xl overflow-hidden shrink-0 border-2 transition-all cursor-pointer ${
                   idx === safeIdx
                     ? "border-[#0F766E] ring-2 ring-teal-600/20"
@@ -334,7 +388,7 @@ export default function BuildingDetailView({
                 {/* eslint-disable-next-line @next/next/no-img-element */}
                 <img
                   src={url}
-                  alt={`รูปย่อ ${idx + 1}`}
+                  alt={t(`รูปย่อ ${idx + 1}`, `Thumbnail ${idx + 1}`)}
                   className="w-full h-full object-cover"
                 />
               </button>
@@ -347,7 +401,7 @@ export default function BuildingDetailView({
           {/* Building Name + Category / Floor / Status Badges */}
           <div className="space-y-2">
             <h2 className="font-heading text-[18px] font-bold text-[#0F172A] leading-snug">
-              {building.name || `อาคาร #${building.id}`}
+              {buildingName}
             </h2>
 
             <div className="flex items-center flex-wrap gap-1.5">
@@ -366,24 +420,24 @@ export default function BuildingDetailView({
                 <span>{badgeDisplayText}</span>
               </span>
 
-              {building.floor_range && (
-                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11.5px] font-semibold bg-slate-100 text-slate-700 border border-slate-200/80">
-                  <Building2 className="w-3 h-3 text-slate-500" />
-                  <span>ชั้น {building.floor_range}</span>
+              {floorRangeLabel && (
+                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11.5px] font-semibold bg-slate-100 text-slate-700 border border-slate-200/80 whitespace-nowrap">
+                  <Building2 className="w-3 h-3 text-slate-500 shrink-0" />
+                  <span>{floorRangeLabel}</span>
                 </span>
               )}
 
               <span
-                className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11.5px] font-semibold border ${statusBadge.cls}`}
+                className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11.5px] font-semibold border whitespace-nowrap ${statusBadge.cls}`}
               >
                 <Clock className="w-3 h-3 shrink-0" />
                 <span>{statusBadge.label}</span>
               </span>
             </div>
 
-            {badge.subtitle && (
+            {subtitleText && (
               <p className="text-xs text-slate-500 leading-relaxed">
-                {badge.subtitle}
+                {subtitleText}
               </p>
             )}
           </div>
@@ -393,10 +447,12 @@ export default function BuildingDetailView({
             <button
               type="button"
               onClick={() => onSelectRoute(building)}
-              className="flex-1 h-11 px-4 rounded-full bg-[#0F766E] hover:bg-[#115E59] active:bg-[#134E4A] text-white text-sm font-bold inline-flex items-center justify-center gap-2 shadow-[0_4px_14px_rgba(15,118,110,0.28)] transition-colors cursor-pointer whitespace-nowrap"
+              className="flex-1 h-11 px-4 rounded-full bg-[#0F766E] hover:bg-[#115E59] active:bg-[#134E4A] text-white text-sm font-bold inline-flex items-center justify-center gap-2 shadow-[0_4px_14px_rgba(15,118,110,0.28)] transition-colors cursor-pointer whitespace-nowrap min-w-0"
             >
               <Navigation className="w-4 h-4 shrink-0" />
-              <span>ดูเส้นทาง / นำทาง</span>
+              <span className="truncate">
+                {t("ดูเส้นทาง / นำทาง", "Start Navigation")}
+              </span>
             </button>
 
             <button
@@ -410,13 +466,13 @@ export default function BuildingDetailView({
             >
               {copiedShare ? (
                 <>
-                  <Check className="w-4 h-4" />
-                  <span>คัดลอกแล้ว</span>
+                  <Check className="w-4 h-4 shrink-0" />
+                  <span>{t("คัดลอกแล้ว", "Copied")}</span>
                 </>
               ) : (
                 <>
-                  <Share2 className="w-4 h-4" />
-                  <span>แชร์</span>
+                  <Share2 className="w-4 h-4 shrink-0" />
+                  <span>{t("แชร์", "Share")}</span>
                 </>
               )}
             </button>
@@ -425,11 +481,13 @@ export default function BuildingDetailView({
           {/* Distance & Entrance / Indoor Guide */}
           <div className="rounded-2xl bg-slate-50/90 border border-slate-200/75 p-3.5 space-y-2.5">
             <div className="flex items-center justify-between gap-2 text-xs">
-              <div className="flex items-center gap-2 font-semibold text-slate-700">
+              <div className="flex items-center gap-2 font-semibold text-slate-700 min-w-0">
                 <Footprints className="w-4 h-4 text-[#0F766E] shrink-0" />
-                <span>ระยะทางจากจุดเริ่มต้น</span>
+                <span className="truncate">
+                  {t("ระยะทางจากจุดเริ่มต้น", "Distance from start")}
+                </span>
               </div>
-              <span className="font-bold text-[#0F172A] tabular-nums">
+              <span className="font-bold text-[#0F172A] tabular-nums shrink-0 whitespace-nowrap">
                 {combinedLabel}
               </span>
             </div>
@@ -438,7 +496,7 @@ export default function BuildingDetailView({
               <div className="pt-2.5 border-t border-slate-200/70 flex items-start gap-2">
                 <Info className="w-4 h-4 text-[#0F766E] shrink-0 mt-0.5" />
                 <p className="text-xs text-slate-600 leading-relaxed whitespace-pre-line">
-                  {building.indoor_guide}
+                  {translateMultiline(building.indoor_guide, lang)}
                 </p>
               </div>
             )}
@@ -447,28 +505,36 @@ export default function BuildingDetailView({
           {/* Floor-by-Floor Departments & Rooms List */}
           {floorGroups.length > 0 ? (
             <div className="space-y-2.5">
-              <div className="flex items-center justify-between">
-                <h3 className="font-heading text-sm font-bold text-[#0F172A] flex items-center gap-1.5">
-                  <Stethoscope className="w-4 h-4 text-[#0F766E]" />
-                  <span>แผนกและห้องตรวจแยกตามชั้น</span>
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="font-heading text-sm font-bold text-[#0F172A] flex items-center gap-1.5 min-w-0">
+                  <Stethoscope className="w-4 h-4 text-[#0F766E] shrink-0" />
+                  <span className="truncate">
+                    {t("แผนกและห้องตรวจแยกตามชั้น", "Departments & Clinics by Floor")}
+                  </span>
                 </h3>
-                <span className="text-[11px] font-semibold text-slate-400">
-                  {structuredDepts.length} แผนก
+                <span className="text-[11px] font-semibold text-slate-400 shrink-0 whitespace-nowrap">
+                  {t(
+                    `${structuredDepts.length} แผนก`,
+                    `${structuredDepts.length} ${structuredDepts.length === 1 ? "dept" : "depts"}`
+                  )}
                 </span>
               </div>
 
               <div className="space-y-2">
                 {floorGroups.map((fg) => (
                   <div
-                    key={`detail-fl-${building.id}-${fg.floor}`}
+                    key={`detail-fl-${building.id}-${fg.key}`}
                     className="rounded-2xl bg-white border border-slate-200/85 overflow-hidden"
                   >
-                    <div className="px-3.5 py-2 bg-slate-50/90 border-b border-slate-100 flex items-center justify-between">
-                      <span className="text-xs font-bold text-[#0F766E]">
+                    <div className="px-3.5 py-2 bg-slate-50/90 border-b border-slate-100 flex items-center justify-between gap-2">
+                      <span className="text-xs font-bold text-[#0F766E] truncate">
                         {fg.floor}
                       </span>
-                      <span className="text-[11px] font-medium text-slate-400">
-                        {fg.items.length} รายการ
+                      <span className="text-[11px] font-medium text-slate-400 shrink-0 whitespace-nowrap">
+                        {t(
+                          `${fg.items.length} รายการ`,
+                          `${fg.items.length} ${fg.items.length === 1 ? "item" : "items"}`
+                        )}
                       </span>
                     </div>
                     <ul className="divide-y divide-slate-100">
@@ -478,22 +544,26 @@ export default function BuildingDetailView({
                           className="px-3.5 py-2.5 space-y-1"
                         >
                           <div className="text-[13px] font-semibold text-[#0F172A] leading-snug">
-                            {dept.name}
+                            {getDepartmentName(dept, lang)}
                           </div>
                           {(dept.operating_hours || dept.phone) && (
                             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px] text-slate-500">
                               {dept.operating_hours && (
                                 <span className="inline-flex items-center gap-1">
-                                  <Clock className="w-3 h-3 text-slate-400" />
-                                  <span>{dept.operating_hours}</span>
+                                  <Clock className="w-3 h-3 text-slate-400 shrink-0" />
+                                  <span>{translateHours(dept.operating_hours, lang)}</span>
                                 </span>
                               )}
                               {dept.phone && (
                                 <a
                                   href={`tel:${dept.phone.replace(/[^0-9+*#]/g, "")}`}
+                                  aria-label={t(
+                                    `โทร ${dept.phone}`,
+                                    `Call ${dept.phone}`
+                                  )}
                                   className="inline-flex items-center gap-1 text-[#0F766E] hover:underline font-medium"
                                 >
-                                  <Phone className="w-3 h-3" />
+                                  <Phone className="w-3 h-3 shrink-0" />
                                   <span>{dept.phone}</span>
                                 </a>
                               )}
@@ -509,8 +579,13 @@ export default function BuildingDetailView({
           ) : fallbackKeywords.length > 0 ? (
             <div className="space-y-2">
               <h3 className="font-heading text-sm font-bold text-[#0F172A] flex items-center gap-1.5">
-                <MapPin className="w-4 h-4 text-[#0F766E]" />
-                <span>หน่วยงานและบริการภายในอาคาร</span>
+                <MapPin className="w-4 h-4 text-[#0F766E] shrink-0" />
+                <span>
+                  {t(
+                    "หน่วยงานและบริการภายในอาคาร",
+                    "Services & Units in this Building"
+                  )}
+                </span>
               </h3>
               <div className="flex flex-wrap gap-1.5">
                 {fallbackKeywords.map((kw, i) => (
@@ -532,7 +607,10 @@ export default function BuildingDetailView({
         <div
           role="dialog"
           aria-modal="true"
-          aria-label={`ภาพขนาดเต็ม ${building.name}`}
+          aria-label={t(
+            `ภาพขนาดเต็ม ${buildingName}`,
+            `Fullscreen photo of ${buildingName}`
+          )}
           className="fixed inset-0 z-[1500] bg-slate-950/95 backdrop-blur-md flex flex-col items-center justify-center p-4"
           onClick={() => setLightboxOpen(false)}
           onTouchStart={handleTouchStart}
@@ -545,18 +623,21 @@ export default function BuildingDetailView({
           >
             <div className="min-w-0 text-white">
               <p className="font-heading text-sm sm:text-base font-bold truncate">
-                {building.name}
+                {buildingName}
               </p>
               {images.length > 1 && (
                 <p className="text-xs text-slate-300 tabular-nums">
-                  รูปที่ {safeIdx + 1} จาก {images.length}
+                  {t(
+                    `รูปที่ ${safeIdx + 1} จาก ${images.length}`,
+                    `Photo ${safeIdx + 1} of ${images.length}`
+                  )}
                 </p>
               )}
             </div>
             <button
               type="button"
               onClick={() => setLightboxOpen(false)}
-              aria-label="ปิดภาพขนาดเต็ม"
+              aria-label={t("ปิดภาพขนาดเต็ม", "Close fullscreen photo")}
               className="w-10 h-10 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center shrink-0 transition-colors cursor-pointer"
             >
               <X className="w-5 h-5" />
@@ -571,7 +652,10 @@ export default function BuildingDetailView({
             {/* eslint-disable-next-line @next/next/no-img-element */}
             <img
               src={images[safeIdx]}
-              alt={`${building.name} ภาพเต็ม ${safeIdx + 1}`}
+              alt={t(
+                `${buildingName} ภาพเต็ม ${safeIdx + 1}`,
+                `${buildingName} fullscreen photo ${safeIdx + 1}`
+              )}
               className="max-w-full max-h-[78dvh] rounded-2xl object-contain shadow-2xl"
             />
 
@@ -580,7 +664,7 @@ export default function BuildingDetailView({
                 <button
                   type="button"
                   onClick={handlePrevImage}
-                  aria-label="รูปก่อนหน้า"
+                  aria-label={t("รูปก่อนหน้า", "Previous photo")}
                   className="absolute left-2 sm:-left-14 top-1/2 -translate-y-1/2 w-11 h-11 rounded-full bg-white/15 hover:bg-white/30 text-white flex items-center justify-center transition-colors cursor-pointer"
                 >
                   <ChevronLeft className="w-6 h-6" />
@@ -588,7 +672,7 @@ export default function BuildingDetailView({
                 <button
                   type="button"
                   onClick={handleNextImage}
-                  aria-label="รูปถัดไป"
+                  aria-label={t("รูปถัดไป", "Next photo")}
                   className="absolute right-2 sm:-right-14 top-1/2 -translate-y-1/2 w-11 h-11 rounded-full bg-white/15 hover:bg-white/30 text-white flex items-center justify-center transition-colors cursor-pointer"
                 >
                   <ChevronRight className="w-6 h-6" />
@@ -608,6 +692,7 @@ export default function BuildingDetailView({
                   key={`lb-thumb-${idx}`}
                   type="button"
                   onClick={() => setActiveIdx(idx)}
+                  aria-label={t(`ดูรูปที่ ${idx + 1}`, `View photo ${idx + 1}`)}
                   className={`w-12 h-9 rounded-lg overflow-hidden shrink-0 border-2 transition-all cursor-pointer ${
                     idx === safeIdx
                       ? "border-white scale-105"
@@ -617,7 +702,7 @@ export default function BuildingDetailView({
                   {/* eslint-disable-next-line @next/next/no-img-element */}
                   <img
                     src={url}
-                    alt={`รูปที่ ${idx + 1}`}
+                    alt={t(`รูปที่ ${idx + 1}`, `Photo ${idx + 1}`)}
                     className="w-full h-full object-cover"
                   />
                 </button>

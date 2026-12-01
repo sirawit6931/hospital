@@ -1,7 +1,15 @@
 "use client";
 
 import "maplibre-gl/dist/maplibre-gl.css";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MutableRefObject,
+} from "react";
 import * as maplibregl from "maplibre-gl";
 import {
   Box,
@@ -37,6 +45,24 @@ import {
 } from "@/lib/hospital3d";
 import type { ActiveNavigationProgress } from "@/lib/navigation";
 import ActiveNavigationOverlay from "@/components/ActiveNavigationOverlay";
+import LanguageToggle from "@/components/LanguageToggle";
+import { useLanguage } from "@/contexts/LanguageContext";
+import {
+  formatDistance,
+  formatFloorCount,
+  getBuildingName,
+  getCategoryName,
+  translateMultiline,
+  translatePlaceName,
+} from "@/lib/hospitalTranslations";
+
+export interface Public3DMapLiveController {
+  updateLivePose: (
+    coords: [number, number],
+    headingDeg: number,
+    options?: { followCamera?: boolean; useJumpTo?: boolean }
+  ) => void;
+}
 
 interface Public3DMapProps {
   mapViewMode: MapViewMode;
@@ -44,6 +70,7 @@ interface Public3DMapProps {
   buildings: MapNode[];
   categories?: Category[];
   previewVersionId?: number | null;
+  liveControllerRef?: MutableRefObject<Public3DMapLiveController | null>;
   displayOriginCoords: [number, number];
   rawOriginCoords: [number, number];
   userHeadingDeg: number;
@@ -84,9 +111,36 @@ interface Public3DMapProps {
 
 const DEFAULT_3D_CENTER: [number, number] = [104.1581, 17.1633]; // [lng, lat]
 const DEFAULT_3D_ZOOM = 15.5;
-const DEFAULT_3D_PITCH = 52;
+const DEFAULT_3D_PITCH = 50;
 const CUBIC_EASE_OUT = (t: number) => 1 - Math.pow(1 - t, 3);
 const DEFAULT_3D_BEARING = -18;
+
+const WORLD_OUTER_RING: [number, number][] = [
+  [-180, -85],
+  [180, -85],
+  [180, 85],
+  [-180, 85],
+  [-180, -85],
+];
+
+const VECTOR_3D_ONLY_LAYERS = [
+  "campus-ground",
+  "greens-fill",
+  "greens-outline",
+  "water-fill",
+  "water-outline",
+  "parking-fill",
+  "parking-outline",
+  "roads-external-casing",
+  "roads-external-fill",
+  "roads-internal-casing",
+  "roads-internal-fill",
+  "buildings-shadow",
+  "trees-3d",
+  "walkways-3d",
+  "buildings-3d",
+  "buildings-3d-translucent",
+];
 
 // Verified free CORS-enabled Thai PBF glyphs (Noto Sans Regular / Bold with Thai 0E00-0E7F)
 const MAPLIBRE_THAI_GLYPHS_URL =
@@ -106,19 +160,30 @@ const CATEGORY_LABEL_TH: Record<string, string> = {
   support: "อาคารบริการและสนับสนุน",
 };
 
+const CATEGORY_LABEL_EN: Record<string, string> = {
+  er: "Emergency / Outpatient",
+  opd: "Outpatient (OPD)",
+  specialty: "Specialty Center / Inpatient Wards",
+  diagnostic: "Diagnostics / Radiology / MRI / Rehab",
+  maternal_child: "Romyen Building / Pediatrics / OB-GYN",
+  support: "Service & Support Building",
+};
+
 const BUILDING_INTERACTIVE_LAYERS = [
   "buildings-3d",
   "buildings-3d-translucent",
+  "buildings-2d-fill",
 ];
 
 let cachedDataset: SakonHospital3DDataset | null = null;
 
-export default function Public3DMap({
+function Public3DMap({
   mapViewMode,
   onChangeMapViewMode,
   buildings,
   categories = [],
   previewVersionId = null,
+  liveControllerRef,
   displayOriginCoords,
   rawOriginCoords,
   userHeadingDeg,
@@ -156,6 +221,7 @@ export default function Public3DMap({
   onChangeMockProgress,
   onResetMockWalk,
 }: Public3DMapProps) {
+  const { lang, t, translationVersion } = useLanguage();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
   const userMarkerRef = useRef<maplibregl.Marker | null>(null);
@@ -170,7 +236,6 @@ export default function Public3DMap({
     null
   );
   const [mapReady, setMapReady] = useState(false);
-  const [isTilted3D, setIsTilted3D] = useState(false);
   const [orbitMode, setOrbitMode] = useState(false);
   const [bearingDeg, setBearingDeg] = useState(0);
   const [forceTranslucent, setForceTranslucent] = useState(false);
@@ -212,8 +277,90 @@ export default function Public3DMap({
   const onMockMapClickRef = useRef(onMockMapClick);
   const onSelectBuildingRef = useRef(onSelectBuilding);
   const onChangeFollowUserRef = useRef(onChangeFollowUser);
+  const isNavigatingRef = useRef(isNavigating);
+  const hoveredIdRef = useRef<string | number | null>(null);
+  const lastHoverMoveAtRef = useRef<number>(0);
+  const lastNavCameraAtRef = useRef<number>(0);
+  const lastRotateStateAtRef = useRef<number>(0);
+  const compassIconRef = useRef<SVGSVGElement | null>(null);
   const nodeByFeatureIdRef = useRef<Map<string, MapNode>>(new Map());
   const lastHeadingCameraAtRef = useRef<number>(0);
+
+  useEffect(() => {
+    isNavigatingRef.current = isNavigating;
+    // Clear any lingering hover highlight immediately when entering Active Navigation
+    if (isNavigating && hoveredIdRef.current !== null && mapRef.current) {
+      mapRef.current.setFeatureState(
+        { source: "buildings", id: hoveredIdRef.current },
+        { hover: false }
+      );
+      hoveredIdRef.current = null;
+      mapRef.current.getCanvas().style.cursor = "";
+    }
+  }, [isNavigating]);
+
+  // Imperative 60fps pose & camera controller (bypasses React state completely during Active Navigation / Simulation)
+  useEffect(() => {
+    if (!liveControllerRef) return;
+    liveControllerRef.current = {
+      updateLivePose: (coords, headingDeg, options) => {
+        const map = mapRef.current;
+        if (!map) return;
+
+        if (!userMarkerRef.current) {
+          const el = document.createElement("div");
+          el.className = "pointer-events-none";
+          el.dataset.mode = mockGpsRef.current ? "mock" : "live";
+          el.innerHTML = buildDirectionalUserMarkerHTML(0, mockGpsRef.current, false);
+          userMarkerRef.current = new maplibregl.Marker({
+            element: el,
+            anchor: "center",
+            rotationAlignment: "map",
+            pitchAlignment: "map",
+          })
+            .setLngLat([coords[1], coords[0]])
+            .setRotation(headingDeg)
+            .addTo(map);
+        } else {
+          userMarkerRef.current.setLngLat([coords[1], coords[0]]);
+          userMarkerRef.current.setRotation(headingDeg);
+        }
+
+        if (options?.followCamera) {
+          if (options.useJumpTo) {
+            // Smooth angular damping inside requestAnimationFrame — zero overlapping easeTo animations
+            const curBearing = map.getBearing();
+            const diff = ((headingDeg - curBearing + 540) % 360) - 180;
+            const smoothBearing = curBearing + diff * 0.16;
+            map.jumpTo({
+              center: [coords[1], coords[0]],
+              bearing: smoothBearing,
+              pitch: 60,
+              zoom: Math.max(map.getZoom(), 19.0),
+              padding: { top: 150, bottom: 130, left: 20, right: 20 },
+            });
+          } else {
+            const now = performance.now();
+            if (now - lastNavCameraAtRef.current >= 280) {
+              lastNavCameraAtRef.current = now;
+              map.easeTo({
+                center: [coords[1], coords[0]],
+                bearing: headingDeg,
+                pitch: 60,
+                zoom: Math.max(map.getZoom(), 19.0),
+                padding: { top: 150, bottom: 130, left: 20, right: 20 },
+                duration: 280,
+                essential: true,
+              });
+            }
+          }
+        }
+      },
+    };
+    return () => {
+      liveControllerRef.current = null;
+    };
+  }, [liveControllerRef]);
 
   useEffect(() => {
     mockGpsRef.current = mockGpsEnabled;
@@ -273,7 +420,7 @@ export default function Public3DMap({
     return apply3DOverrides(dataset, overrides3D);
   }, [dataset, overrides3D]);
 
-  // Bind PostgreSQL map_nodes, and make buildings translucent when user walks inside
+  // Bind PostgreSQL map_nodes, and make buildings translucent along route (decoupled from live GPS coords to prevent 3D re-tessellation & flicker!)
   const boundBuildings = useMemo(() => {
     if (!effectiveDataset) return null;
     return bindMapNodesTo3DBuildings(
@@ -283,7 +430,7 @@ export default function Public3DMap({
       routeData?.path ?? null,
       forceTranslucent,
       null,
-      displayOriginCoords
+      null
     );
   }, [
     effectiveDataset,
@@ -291,7 +438,6 @@ export default function Public3DMap({
     targetBuilding?.id,
     routeData?.path,
     forceTranslucent,
-    displayOriginCoords,
   ]);
 
   useEffect(() => {
@@ -307,11 +453,30 @@ export default function Public3DMap({
     // Point MapLibre GL JS worker to /public/maplibre-gl-csp-worker.js for Next.js Turbopack compatibility
     maplibregl.setWorkerUrl("/maplibre-gl-csp-worker.js");
 
+    // Build inverse campus mask polygon (world outer ring with Sakon Nakhon Hospital campus hole)
+    const campusRing = dataset.campus?.features?.[0]?.geometry?.coordinates?.[0];
+    const campusInverseMaskFC: GeoJSON.FeatureCollection =
+      campusRing && campusRing.length >= 4
+        ? {
+            type: "FeatureCollection",
+            features: [
+              {
+                type: "Feature",
+                properties: {},
+                geometry: {
+                  type: "Polygon",
+                  coordinates: [WORLD_OUTER_RING, campusRing],
+                },
+              },
+            ],
+          }
+        : EMPTY_FC;
+
     const map = new maplibregl.Map({
       container: containerRef.current,
       center: dataset.meta.center || DEFAULT_3D_CENTER,
       zoom: DEFAULT_3D_ZOOM,
-      pitch: 0,
+      pitch: mapViewMode === "3d" ? DEFAULT_3D_PITCH : 0,
       bearing: 0,
       minZoom: 15.5,
       maxZoom: 19,
@@ -334,6 +499,24 @@ export default function Public3DMap({
           position: [1.5, 200, 42],
         },
         sources: {
+          satelliteTiles: {
+            type: "raster",
+            tiles: [
+              "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+            ],
+            tileSize: 256,
+            maxzoom: 17,
+          },
+          streetTiles: {
+            type: "raster",
+            tiles: ["https://tile.openstreetmap.org/{z}/{x}/{y}.png"],
+            tileSize: 256,
+            maxzoom: 18,
+          },
+          campusMask: {
+            type: "geojson",
+            data: campusInverseMaskFC,
+          },
           campus: {
             type: "geojson",
             data: dataset.campus as unknown as GeoJSON.FeatureCollection,
@@ -391,6 +574,33 @@ export default function Public3DMap({
             id: "bg-canvas",
             type: "background",
             paint: { "background-color": "#E6EDF4" },
+          },
+          // High-Res Satellite Raster Layer (Esri World Imagery with smooth MapLibre overzoom past z17)
+          {
+            id: "raster-satellite",
+            type: "raster",
+            source: "satelliteTiles",
+            layout: { visibility: "none" },
+            paint: { "raster-fade-duration": 200 },
+          },
+          // 2D Road Raster Layer (OSM Standard Street Map with smooth MapLibre overzoom past z18)
+          {
+            id: "raster-street",
+            type: "raster",
+            source: "streetTiles",
+            layout: { visibility: "none" },
+            paint: { "raster-fade-duration": 200 },
+          },
+          // Inverse Campus Mask for Satellite & 2D Road modes (hides external tiles outside hospital perimeter)
+          {
+            id: "campus-inverse-mask",
+            type: "fill",
+            source: "campusMask",
+            layout: { visibility: "none" },
+            paint: {
+              "fill-color": "#E6EDF4",
+              "fill-opacity": 1,
+            },
           },
           // Hospital Campus Ground (OSM way/494975554)
           {
@@ -559,6 +769,24 @@ export default function Public3DMap({
               "fill-color": "#0F172A",
               "fill-opacity": 0.14,
               "fill-translate": [5, 6],
+            },
+          },
+          // 2D Building Footprint Fill (shown in Satellite & 2D Road modes so buildings remain clickable & readable)
+          {
+            id: "buildings-2d-fill",
+            type: "fill",
+            source: "buildings",
+            layout: { visibility: "none" },
+            paint: {
+              "fill-color": [
+                "case",
+                ["boolean", ["get", "is_target"], false],
+                "#BE123C",
+                ["boolean", ["feature-state", "hover"], false],
+                "#14B8A6",
+                ["coalesce", ["get", "color"], "#94A3B8"],
+              ],
+              "fill-opacity": 0.65,
             },
           },
           // Crisp architectural footprint outline (isometric wall-map style)
@@ -852,13 +1080,26 @@ export default function Public3DMap({
       "bottom-right"
     );
 
-    let hoveredId: string | number | null = null;
-
     map.on("load", () => {
       setMapReady(true);
     });
 
     map.on("rotate", () => {
+      const b = ((Math.round(map.getBearing()) % 360) + 360) % 360;
+      if (compassIconRef.current) {
+        compassIconRef.current.style.transform = `rotate(${-b}deg)`;
+      }
+      // Avoid 60fps React re-renders during Active Navigation rotation
+      if (isNavigatingRef.current) return;
+      const now = performance.now();
+      if (now - lastRotateStateAtRef.current >= 120) {
+        lastRotateStateAtRef.current = now;
+        setBearingDeg(b);
+      }
+    });
+
+    map.on("rotateend", () => {
+      if (isNavigatingRef.current) return;
       const b = ((Math.round(map.getBearing()) % 360) + 360) % 360;
       setBearingDeg(b);
     });
@@ -875,35 +1116,43 @@ export default function Public3DMap({
       }
     });
 
-    // Hover & Click handlers across both solid & translucent 3D building layers
+    // Hover & Click handlers across solid, translucent 3D, and 2D building layers
     for (const layerId of BUILDING_INTERACTIVE_LAYERS) {
       map.on("mousemove", layerId, (e) => {
+        // Completely disable hover feature-state churn during Active Navigation to prevent 3D building flicker & GPU overhead
+        if (isNavigatingRef.current) return;
+        const now = performance.now();
+        if (now - lastHoverMoveAtRef.current < 60) return;
+        lastHoverMoveAtRef.current = now;
+
         map.getCanvas().style.cursor = mockGpsRef.current
           ? "crosshair"
           : "pointer";
         const feat = e.features?.[0];
         if (!feat || feat.id === undefined) return;
-        if (hoveredId !== null && hoveredId !== feat.id) {
+        if (hoveredIdRef.current === feat.id) return;
+        if (hoveredIdRef.current !== null) {
           map.setFeatureState(
-            { source: "buildings", id: hoveredId },
+            { source: "buildings", id: hoveredIdRef.current },
             { hover: false }
           );
         }
-        hoveredId = feat.id;
+        hoveredIdRef.current = feat.id;
         map.setFeatureState(
-          { source: "buildings", id: hoveredId },
+          { source: "buildings", id: hoveredIdRef.current },
           { hover: true }
         );
       });
 
       map.on("mouseleave", layerId, () => {
+        if (isNavigatingRef.current) return;
         map.getCanvas().style.cursor = mockGpsRef.current ? "crosshair" : "";
-        if (hoveredId !== null) {
+        if (hoveredIdRef.current !== null) {
           map.setFeatureState(
-            { source: "buildings", id: hoveredId },
+            { source: "buildings", id: hoveredIdRef.current },
             { hover: false }
           );
-          hoveredId = null;
+          hoveredIdRef.current = null;
         }
       });
 
@@ -957,6 +1206,7 @@ export default function Public3DMap({
       userMarkerRef.current?.remove();
       rawGhostMarkerRef.current?.remove();
       targetMarkerRef.current?.remove();
+      focusedMarkerRef.current?.remove();
       map.remove();
       mapRef.current = null;
       setMapReady(false);
@@ -970,7 +1220,94 @@ export default function Public3DMap({
     map.getCanvas().style.cursor = mockGpsEnabled ? "crosshair" : "";
   }, [mockGpsEnabled, mapReady]);
 
-  // Sync bound 3D buildings & MapLibre Symbol Layer labels whenever DB buildings / route / target changes
+  // Instant Layer & Pitch Switch across 3D / Satellite / 2D Road on the SAME MapLibre instance
+  // Preserves center, zoom, bearing, route, GPS marker, focused building, and campus bounds!
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady) return;
+
+    const is3D = mapViewMode === "3d";
+    const isSat = mapViewMode === "satellite";
+    const isStreet = mapViewMode === "street";
+
+    const setVis = (layerId: string, visible: boolean) => {
+      if (map.getLayer(layerId)) {
+        map.setLayoutProperty(
+          layerId,
+          "visibility",
+          visible ? "visible" : "none"
+        );
+      }
+    };
+
+    // 1. Toggle raster base layers & inverse campus mask
+    setVis("raster-satellite", isSat);
+    setVis("raster-street", isStreet);
+    setVis("campus-inverse-mask", isSat || isStreet);
+
+    // 2. Toggle 3D vector ground / extrusions vs 2D footprints
+    for (const id of VECTOR_3D_ONLY_LAYERS) {
+      setVis(id, is3D);
+    }
+    setVis("buildings-2d-fill", !is3D);
+
+    // 3. Tune 2D footprint & outline styling per mode
+    if (map.getLayer("buildings-2d-fill")) {
+      map.setPaintProperty("buildings-2d-fill", "fill-opacity", isSat ? 0.22 : 0.65);
+    }
+    if (map.getLayer("buildings-outline")) {
+      map.setPaintProperty(
+        "buildings-outline",
+        "line-color",
+        isSat ? "#FFFFFF" : isStreet ? "#334155" : "#475569"
+      );
+      map.setPaintProperty(
+        "buildings-outline",
+        "line-width",
+        isSat ? 1.8 : isStreet ? 1.5 : 1.1
+      );
+      map.setPaintProperty(
+        "buildings-outline",
+        "line-opacity",
+        isSat ? 0.92 : isStreet ? 0.85 : 0.55
+      );
+    }
+    if (map.getLayer("campus-outline")) {
+      map.setPaintProperty(
+        "campus-outline",
+        "line-color",
+        isSat ? "#14B8A6" : isStreet ? "#0F766E" : "#94A3B8"
+      );
+      map.setPaintProperty(
+        "campus-outline",
+        "line-width",
+        is3D ? 2.2 : 2.6
+      );
+    }
+
+    // 4. Smoothly animate pitch ONLY (preserving current center, zoom, and bearing)
+    if (!isNavigating) {
+      const targetPitch = is3D ? DEFAULT_3D_PITCH : 0;
+      if (Math.abs(map.getPitch() - targetPitch) > 0.5) {
+        map.easeTo({
+          pitch: targetPitch,
+          duration: 500,
+          easing: CUBIC_EASE_OUT,
+          essential: true,
+        });
+      }
+    }
+  }, [mapViewMode, mapReady, isNavigating]);
+
+  const buildingById = useMemo(() => {
+    const map = new Map<number, MapNode>();
+    for (const b of buildings) {
+      map.set(b.id, b);
+    }
+    return map;
+  }, [buildings]);
+
+  // Sync bound 3D buildings & MapLibre Symbol Layer labels whenever DB buildings / route / target / lang changes
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady || !boundBuildings) return;
@@ -986,26 +1323,86 @@ export default function Public3DMap({
     const labelSrc = map.getSource("buildingLabels") as
       | maplibregl.GeoJSONSource
       | undefined;
+    const localizedLabelFeatures = boundBuildings.labelFeatures.map((feat) => {
+      const p = feat.properties;
+      if (lang === "en") {
+        const linkedNode =
+          boundBuildings.nodeByFeatureId.get(p.id) ||
+          (p.linked_node_id ? buildingById.get(p.linked_node_id) : undefined);
+        const rawNameEn = linkedNode
+          ? (linkedNode as unknown as Record<string, unknown>).name_en
+          : null;
+        const nodeNameEn =
+          typeof rawNameEn === "string" && rawNameEn.trim().length > 0
+            ? rawNameEn.trim()
+            : null;
+        return {
+          ...feat,
+          properties: {
+            ...p,
+            short_name:
+              nodeNameEn || translatePlaceName(p.short_name || p.name, "en"),
+            name:
+              nodeNameEn || translatePlaceName(p.name || p.short_name, "en"),
+          },
+        };
+      }
+      // Thai mode: keeps existing Thai labels untouched, translates pure-English admin-added labels to Thai
+      return {
+        ...feat,
+        properties: {
+          ...p,
+          short_name: translatePlaceName(p.short_name || p.name, "th"),
+          name: translatePlaceName(p.name || p.short_name, "th"),
+        },
+      };
+    });
+
     labelSrc?.setData({
       type: "FeatureCollection",
-      features: boundBuildings.labelFeatures,
+      features: localizedLabelFeatures,
     } as unknown as GeoJSON.FeatureCollection);
+  }, [boundBuildings, buildingById, lang, mapReady, translationVersion]);
 
-    if (effectiveDataset) {
-      const syncSource = (id: string, data: unknown) => {
-        const src = map.getSource(id) as maplibregl.GeoJSONSource | undefined;
-        if (src && data) src.setData(data as GeoJSON.FeatureCollection);
-      };
-      syncSource("parking", effectiveDataset.parking);
-      syncSource("greens", effectiveDataset.greens);
-      syncSource("water", effectiveDataset.water);
-      syncSource("walkways", effectiveDataset.walkways);
-      syncSource("trees", effectiveDataset.trees || EMPTY_FC);
-      syncSource("entrances", effectiveDataset.entrances);
-    }
-  }, [boundBuildings, effectiveDataset, mapReady]);
+  // Sync static campus environment layers ONLY when dataset overrides or language changes (never on route/GPS moves)
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady || !effectiveDataset) return;
 
-  // 1. Sync Active Route Polyline Data (pure setData — never touches camera or recreates layers)
+    const syncSource = (id: string, data: unknown) => {
+      const src = map.getSource(id) as maplibregl.GeoJSONSource | undefined;
+      if (src && data) src.setData(data as GeoJSON.FeatureCollection);
+    };
+    syncSource("parking", effectiveDataset.parking);
+    syncSource("greens", effectiveDataset.greens);
+    syncSource("water", effectiveDataset.water);
+    syncSource("walkways", effectiveDataset.walkways);
+    syncSource("coveredWalkwayLines", effectiveDataset.covered_walkway_lines || EMPTY_FC);
+    syncSource("trees", effectiveDataset.trees || EMPTY_FC);
+
+    const localizedEntrances = effectiveDataset.entrances?.features
+      ? {
+          ...effectiveDataset.entrances,
+          features: effectiveDataset.entrances.features.map((feat) => ({
+            ...feat,
+            properties: {
+              ...feat.properties,
+              name: translatePlaceName(feat.properties?.name, lang),
+            },
+          })),
+        }
+      : effectiveDataset.entrances;
+    syncSource("entrances", localizedEntrances);
+  }, [effectiveDataset, lang, mapReady, translationVersion]);
+
+  // 1. Sync Active Route Polyline Data (throttled during Active Navigation so route setData doesn't spam GPU)
+  const lastRouteSyncRef = useRef<{
+    routeRef: RouteResponse | null;
+    isNav: boolean;
+    traveledM: number;
+    hasArrived: boolean;
+  }>({ routeRef: null, isNav: false, traveledM: -999, hasArrived: false });
+
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
@@ -1021,6 +1418,22 @@ export default function Public3DMap({
     const path = routeData?.path ?? null;
     if (path && path.length >= 2) {
       if (isNavigating && navProgress) {
+        const prev = lastRouteSyncRef.current;
+        const sameRoute = prev.routeRef === routeData && prev.isNav === true;
+        if (
+          sameRoute &&
+          prev.hasArrived === navProgress.hasArrived &&
+          Math.abs(navProgress.traveledDistanceM - prev.traveledM) < 2
+        ) {
+          return;
+        }
+        lastRouteSyncRef.current = {
+          routeRef: routeData,
+          isNav: true,
+          traveledM: navProgress.traveledDistanceM,
+          hasArrived: navProgress.hasArrived,
+        };
+
         const remCoords = navProgress.remainingPath.map(([lat, lng]) => [
           lng,
           lat,
@@ -1058,6 +1471,12 @@ export default function Public3DMap({
             : EMPTY_FC
         );
       } else {
+        lastRouteSyncRef.current = {
+          routeRef: routeData,
+          isNav: false,
+          traveledM: -999,
+          hasArrived: false,
+        };
         passedSrc?.setData(EMPTY_FC);
         const lngLatCoords = path.map(([lat, lng]) => [lng, lat]);
         routeSrc.setData({
@@ -1075,6 +1494,12 @@ export default function Public3DMap({
         });
       }
     } else {
+      lastRouteSyncRef.current = {
+        routeRef: null,
+        isNav: false,
+        traveledM: -999,
+        hasArrived: false,
+      };
       routeSrc.setData(EMPTY_FC);
       passedSrc?.setData(EMPTY_FC);
     }
@@ -1346,7 +1771,6 @@ export default function Public3DMap({
       const navBearing = isSimulatingWalk
         ? navProgress?.currentSegmentBearingDeg ?? userHeadingDeg
         : userHeadingDeg;
-      setIsTilted3D(true);
       map.easeTo({
         center: [displayOriginCoords[1], displayOriginCoords[0]],
         zoom: 19.2,
@@ -1357,10 +1781,9 @@ export default function Public3DMap({
         essential: true,
       });
     } else if (!isNavigating && prevIsNavigatingRef.current) {
-      setIsTilted3D(false);
       map.easeTo({
         zoom: 17.5,
-        pitch: 0,
+        pitch: mapViewMode === "3d" ? DEFAULT_3D_PITCH : 0,
         bearing: 0,
         padding: { top: 0, bottom: 0, left: 0, right: 0 },
         duration: 650,
@@ -1390,21 +1813,23 @@ export default function Public3DMap({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [recenterTrigger, mapReady]);
 
-  // Smooth real-time camera follow while walking (and heading-up bearing in Active Nav / Heading-Up mode)
+  // Smooth real-time camera follow while walking (simulation uses rAF jumpTo via liveControllerRef to avoid overlapping easeTo)
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady || !followUser) return;
     if (isNavigating) {
-      const navBearing = isSimulatingWalk
-        ? navProgress?.currentSegmentBearingDeg ?? userHeadingDeg
-        : userHeadingDeg;
+      // During walk simulation, 60fps requestAnimationFrame drives the camera via jumpTo without collision
+      if (isSimulatingWalk) return;
+      const now = performance.now();
+      if (now - lastNavCameraAtRef.current < 280) return;
+      lastNavCameraAtRef.current = now;
       map.easeTo({
         center: [displayOriginCoords[1], displayOriginCoords[0]],
-        bearing: navBearing,
+        bearing: userHeadingDeg,
         pitch: 60,
         zoom: Math.max(map.getZoom(), 19.0),
         padding: { top: 150, bottom: 130, left: 20, right: 20 },
-        duration: 320,
+        duration: 280,
         essential: true,
       });
       return;
@@ -1419,7 +1844,6 @@ export default function Public3DMap({
     followUser,
     isNavigating,
     isSimulatingWalk,
-    navProgress?.currentSegmentBearingDeg,
     userHeadingDeg,
     mapReady,
   ]);
@@ -1558,37 +1982,40 @@ export default function Public3DMap({
     });
   }, []);
 
-  const handleToggleTilt = useCallback(() => {
+  const handleToggleQuick3D = useCallback(() => {
+    onChangeMapViewMode(mapViewMode === "3d" ? "street" : "3d");
+  }, [mapViewMode, onChangeMapViewMode]);
+
+  const handleCompassAction = useCallback(() => {
     const map = mapRef.current;
-    setIsTilted3D((prev) => {
-      const next = !prev;
-      map?.stop();
-      map?.easeTo({
-        pitch: next ? DEFAULT_3D_PITCH : 0,
-        bearing: next ? DEFAULT_3D_BEARING : 0,
-        duration: 650,
+    // If map is manually rotated away from North and not in heading-up mode, reset bearing to 0° first
+    if (map && !headingUpMode && Math.abs(map.getBearing()) > 2) {
+      map.easeTo({
+        bearing: 0,
+        duration: 420,
         easing: CUBIC_EASE_OUT,
         essential: true,
       });
-      return next;
-    });
-  }, []);
+      return;
+    }
+    // Otherwise toggle Heading-Up mode cleanly in ANY mapViewMode (3D / Satellite / 2D Road)
+    onToggleHeadingUp?.();
+  }, [headingUpMode, onToggleHeadingUp]);
 
   const handleResetCampusView = useCallback(() => {
     const map = mapRef.current;
     if (!map) return;
-    setIsTilted3D(false);
     map.stop();
     map.easeTo({
       center: dataset?.meta.center || DEFAULT_3D_CENTER,
       zoom: DEFAULT_3D_ZOOM,
-      pitch: 0,
+      pitch: mapViewMode === "3d" ? DEFAULT_3D_PITCH : 0,
       bearing: 0,
       duration: 650,
       easing: CUBIC_EASE_OUT,
       essential: true,
     });
-  }, [dataset]);
+  }, [dataset, mapViewMode]);
 
   const hasRoutePath = Boolean(routeData?.path && routeData.path.length >= 2);
 
@@ -1600,7 +2027,10 @@ export default function Public3DMap({
         <div className="absolute inset-0 z-10 bg-[#E6EDF4] flex flex-col items-center justify-center gap-2 text-slate-600">
           <Loader2 className="w-7 h-7 animate-spin text-[#0F766E]" />
           <span className="text-sm font-semibold">
-            กำลังสร้างแผนที่ 3D โรงพยาบาลสกลนคร...
+            {t(
+              "กำลังสร้างแผนที่ 3D โรงพยาบาลสกลนคร...",
+              "Loading Sakon Nakhon Hospital 3D Map..."
+            )}
           </span>
         </div>
       )}
@@ -1608,7 +2038,10 @@ export default function Public3DMap({
       {/* Google-Maps-Style Active Turn-by-Turn Navigation HUD */}
       {isNavigating && navProgress && targetBuilding && (
         <ActiveNavigationOverlay
-          targetName={routeData?.target_building?.name || targetBuilding.name}
+          targetName={getBuildingName(
+            routeData?.target_building || targetBuilding,
+            lang
+          )}
           navProgress={navProgress}
           isAutoRerouting={isAutoRerouting}
           followUser={followUser}
@@ -1626,43 +2059,65 @@ export default function Public3DMap({
         <div className="absolute top-[116px] md:top-16 left-1/2 -translate-x-1/2 z-[400] pointer-events-none">
           <div className="pointer-events-auto rounded-full bg-[#0F172A]/90 backdrop-blur text-white px-3.5 py-1.5 shadow-md text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap">
             <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-400 shrink-0" />
-            <span>กำลังคำนวณเส้นทางใหม่...</span>
+            <span>
+              {t("กำลังคำนวณเส้นทางใหม่...", "Recalculating route...")}
+            </span>
           </div>
         </div>
       )}
 
-      {/* Top-Right Apple Maps Style Frosted Glass Control Stack */}
+      {/* Top-Right Language Toggle + Apple Maps Style Frosted Glass Control Stack */}
       <div
         ref={controlsPopoverRef}
-        className={`absolute right-3 md:right-3.5 z-[410] flex flex-col items-end gap-2 ${isNavigating ? "top-40 sm:top-36" : "top-[120px] md:top-3.5"
-          }`}
+        className={`pointer-events-none absolute right-3 md:right-3.5 z-[410] flex flex-col items-end gap-2.5 ${
+          isNavigating ? "top-40 sm:top-36" : "top-[120px] md:top-3.5"
+        }`}
       >
-        <div className="relative rounded-2xl bg-white/92 backdrop-blur-xl border border-black/[0.08] shadow-[0_4px_18px_rgba(15,23,42,0.12)] divide-y divide-slate-200/70">
-          {/* 1) One-tap 3D / 2D Tilt Toggle */}
+        {!isNavigating && <LanguageToggle />}
+
+        <div
+          className={`pointer-events-auto relative rounded-2xl border border-black/[0.08] shadow-[0_4px_18px_rgba(15,23,42,0.12)] divide-y divide-slate-200/70 ${
+            isNavigating ? "bg-white/95" : "bg-white/92 backdrop-blur-xl"
+          }`}
+        >
+          {/* 1) One-tap 3D / 2D Quick Mode Toggle (instant layer switch, zero reload) */}
           <button
             type="button"
-            onClick={handleToggleTilt}
-            title={isTilted3D ? "สลับเป็นมุมมอง 2D" : "สลับเป็นมุมมอง 3D"}
-            aria-label={isTilted3D ? "สลับเป็นมุมมอง 2D" : "สลับเป็นมุมมอง 3D"}
-            className={`w-10 h-10 rounded-t-2xl text-[12px] font-bold tracking-tight flex items-center justify-center transition-colors cursor-pointer ${isTilted3D
-              ? "bg-[#0F766E] text-white"
-              : "text-slate-700 hover:bg-slate-100/80"
-              }`}
+            onClick={handleToggleQuick3D}
+            title={
+              mapViewMode === "3d"
+                ? t("สลับเป็นแผนที่ 2D", "Switch to 2D Map")
+                : t("สลับเป็นแผนที่ 3D", "Switch to 3D Map")
+            }
+            aria-label={
+              mapViewMode === "3d"
+                ? t("สลับเป็นแผนที่ 2D", "Switch to 2D Map")
+                : t("สลับเป็นแผนที่ 3D", "Switch to 3D Map")
+            }
+            className={`w-10 h-10 rounded-t-2xl text-[12px] font-bold tracking-tight flex items-center justify-center transition-colors cursor-pointer ${
+              mapViewMode === "3d"
+                ? "bg-[#0F766E] text-white"
+                : "text-slate-700 hover:bg-slate-100/80"
+            }`}
           >
-            {isTilted3D ? "2D" : "3D"}
+            {mapViewMode === "3d" ? "2D" : "3D"}
           </button>
 
           {/* 2) Layers & Display Settings Popover Trigger */}
           <button
             type="button"
             onClick={() => setControlsOpen((prev) => !prev)}
-            title="ชั้นข้อมูลและการแสดงผล"
-            aria-label="ชั้นข้อมูลและการแสดงผล"
+            title={t("ชั้นข้อมูลและการแสดงผล", "Layers & Display Settings")}
+            aria-label={t(
+              "ชั้นข้อมูลและการแสดงผล",
+              "Layers & Display Settings"
+            )}
             aria-expanded={controlsOpen}
-            className={`w-10 h-10 flex items-center justify-center transition-colors cursor-pointer ${controlsOpen || mockGpsEnabled
-              ? "bg-teal-50 text-[#0F766E]"
-              : "text-slate-700 hover:bg-slate-100/80"
-              }`}
+            className={`w-10 h-10 flex items-center justify-center transition-colors cursor-pointer ${
+              controlsOpen || mockGpsEnabled
+                ? "bg-teal-50 text-[#0F766E]"
+                : "text-slate-700 hover:bg-slate-100/80"
+            }`}
           >
             <Layers className="w-[18px] h-[18px]" />
           </button>
@@ -1673,47 +2128,65 @@ export default function Public3DMap({
             onClick={onLocateMe}
             title={
               followUser && gpsAccuracyMeters !== null && gpsStatus === "ready"
-                ? `ตำแหน่งฉัน (±${gpsAccuracyMeters} ม.)`
-                : "ตำแหน่งฉัน"
+                ? `${t("ตำแหน่งฉัน", "My Location")} (±${formatDistance(
+                    gpsAccuracyMeters,
+                    lang
+                  )})`
+                : t("ตำแหน่งฉัน", "My Location")
             }
-            aria-label="ตำแหน่งฉัน"
-            className={`w-10 h-10 flex items-center justify-center transition-colors cursor-pointer ${followUser
-              ? "bg-teal-50 text-[#0F766E]"
-              : "text-slate-700 hover:bg-slate-100/80"
-              }`}
+            aria-label={t("ตำแหน่งฉัน", "My Location")}
+            className={`w-10 h-10 flex items-center justify-center transition-colors cursor-pointer ${
+              followUser
+                ? "bg-teal-50 text-[#0F766E]"
+                : "text-slate-700 hover:bg-slate-100/80"
+            }`}
           >
             <LocateFixed className="w-[18px] h-[18px]" />
           </button>
 
-          {/* 4) Heading-Up Mode */}
+          {/* 4) Unified Compass / Heading-Up Control (works in 3D, Satellite, and 2D without switching mode) */}
           <button
             type="button"
-            onClick={onToggleHeadingUp}
+            onClick={handleCompassAction}
             title={
               headingUpMode && followUser
-                ? "ปิดโหมดหมุนตามทิศ"
-                : "หมุนแผนที่ตามทิศ"
+                ? t("ปิดโหมดหมุนตามทิศ", "Disable Heading-Up Mode")
+                : Math.abs(bearingDeg) > 2 && Math.abs(bearingDeg - 360) > 2
+                ? t("รีเซ็ตทิศเหนือ", "Reset North")
+                : t("หมุนแผนที่ตามทิศ", "Enable Heading-Up Mode")
             }
-            aria-label="หมุนแผนที่ตามทิศ"
-            className={`w-10 h-10 rounded-b-2xl flex items-center justify-center transition-colors cursor-pointer ${headingUpMode && followUser
-              ? "bg-teal-50 text-[#0F766E]"
-              : "text-slate-700 hover:bg-slate-100/80"
-              }`}
+            aria-label={t(
+              "เข็มทิศ / หมุนแผนที่ตามทิศ",
+              "Compass / Heading-Up Mode"
+            )}
+            className={`w-10 h-10 rounded-b-2xl flex items-center justify-center transition-colors cursor-pointer ${
+              headingUpMode && followUser
+                ? "bg-teal-50 text-[#0F766E]"
+                : "text-slate-700 hover:bg-slate-100/80"
+            }`}
           >
-            <Compass className="w-[18px] h-[18px]" />
+            <Compass
+              ref={compassIconRef}
+              className="w-[18px] h-[18px] transition-transform duration-150"
+              style={{ transform: `rotate(${-bearingDeg}deg)` }}
+            />
           </button>
 
           {controlsOpen && (
-            <div className="absolute top-0 right-12 w-64 rounded-2xl bg-white/96 backdrop-blur-xl border border-black/[0.08] shadow-[0_12px_32px_rgba(15,23,42,0.16)] p-3 space-y-3">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-bold text-[#0F172A]">
-                  รูปแบบแผนที่
+            <div
+              className={`absolute top-0 md:top-[56px] right-12 z-20 w-[276px] rounded-2xl border border-black/[0.08] shadow-[0_12px_32px_rgba(15,23,42,0.16)] p-3 space-y-3 ${
+                isNavigating ? "bg-white/95" : "bg-white/96 backdrop-blur-xl"
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-bold text-[#0F172A] truncate">
+                  {t("รูปแบบแผนที่", "Map Style")}
                 </span>
                 <button
                   type="button"
                   onClick={() => setControlsOpen(false)}
-                  aria-label="ปิดแผงควบคุม"
-                  className="w-6 h-6 rounded-lg hover:bg-slate-100 text-slate-400 flex items-center justify-center cursor-pointer"
+                  aria-label={t("ปิดแผงควบคุม", "Close controls")}
+                  className="w-6 h-6 rounded-lg hover:bg-slate-100 text-slate-400 flex items-center justify-center shrink-0 cursor-pointer"
                 >
                   <X className="w-3.5 h-3.5" />
                 </button>
@@ -1727,12 +2200,13 @@ export default function Public3DMap({
                     onChangeMapViewMode("3d");
                     setControlsOpen(false);
                   }}
-                  className={`min-h-[34px] rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 transition-colors cursor-pointer ${mapViewMode === "3d"
-                    ? "bg-[#0F766E] text-white shadow-xs"
-                    : "text-slate-600 hover:bg-white"
-                    }`}
+                  className={`min-h-[34px] px-1.5 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 whitespace-nowrap transition-colors cursor-pointer ${
+                    mapViewMode === "3d"
+                      ? "bg-[#0F766E] text-white shadow-xs"
+                      : "text-slate-600 hover:bg-white"
+                  }`}
                 >
-                  <Box className="w-3.5 h-3.5" />
+                  <Box className="w-3.5 h-3.5 shrink-0" />
                   <span>3D</span>
                 </button>
                 <button
@@ -1741,13 +2215,14 @@ export default function Public3DMap({
                     onChangeMapViewMode("satellite");
                     setControlsOpen(false);
                   }}
-                  className={`min-h-[34px] rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 transition-colors cursor-pointer ${mapViewMode === "satellite"
-                    ? "bg-[#0F766E] text-white shadow-xs"
-                    : "text-slate-600 hover:bg-white"
-                    }`}
+                  className={`min-h-[34px] px-1.5 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 whitespace-nowrap transition-colors cursor-pointer ${
+                    mapViewMode === "satellite"
+                      ? "bg-[#0F766E] text-white shadow-xs"
+                      : "text-slate-600 hover:bg-white"
+                  }`}
                 >
-                  <Globe className="w-3.5 h-3.5" />
-                  <span>ดาวเทียม</span>
+                  <Globe className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">{t("ดาวเทียม", "Satellite")}</span>
                 </button>
                 <button
                   type="button"
@@ -1755,13 +2230,14 @@ export default function Public3DMap({
                     onChangeMapViewMode("street");
                     setControlsOpen(false);
                   }}
-                  className={`min-h-[34px] rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 transition-colors cursor-pointer ${mapViewMode === "street"
-                    ? "bg-[#0F766E] text-white shadow-xs"
-                    : "text-slate-600 hover:bg-white"
-                    }`}
+                  className={`min-h-[34px] px-1.5 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 whitespace-nowrap transition-colors cursor-pointer ${
+                    mapViewMode === "street"
+                      ? "bg-[#0F766E] text-white shadow-xs"
+                      : "text-slate-600 hover:bg-white"
+                  }`}
                 >
-                  <MapIcon className="w-3.5 h-3.5" />
-                  <span>ถนน</span>
+                  <MapIcon className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">{t("แผนที่ 2D", "2D Map")}</span>
                 </button>
               </div>
 
@@ -1770,13 +2246,14 @@ export default function Public3DMap({
                 <button
                   type="button"
                   onClick={() => setForceTranslucent((prev) => !prev)}
-                  className={`min-h-[36px] px-2.5 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${forceTranslucent
-                    ? "bg-[#0F766E] border-[#0F766E] text-white"
-                    : "bg-white border-slate-200 text-slate-700 hover:bg-slate-50"
-                    }`}
+                  className={`min-h-[36px] min-w-0 px-2.5 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                    forceTranslucent
+                      ? "bg-[#0F766E] border-[#0F766E] text-white"
+                      : "bg-white border-slate-200 text-slate-700 hover:bg-slate-50"
+                  }`}
                 >
-                  <Eye className="w-3.5 h-3.5" />
-                  <span>โปร่งแสง</span>
+                  <Eye className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">{t("โปร่งแสง", "Translucent")}</span>
                 </button>
 
                 <button
@@ -1785,10 +2262,10 @@ export default function Public3DMap({
                     handleResetCampusView();
                     setControlsOpen(false);
                   }}
-                  className="min-h-[36px] px-2.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center justify-center gap-1.5 cursor-pointer"
+                  className="min-h-[36px] min-w-0 px-2.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center justify-center gap-1.5 cursor-pointer"
                 >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  <span>รีเซ็ตมุม</span>
+                  <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">{t("รีเซ็ตมุม", "Reset View")}</span>
                 </button>
 
                 <button
@@ -1797,10 +2274,12 @@ export default function Public3DMap({
                     setLegendOpen((prev) => !prev);
                     setControlsOpen(false);
                   }}
-                  className="min-h-[36px] px-2.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center justify-center gap-1.5 cursor-pointer"
+                  className="min-h-[36px] min-w-0 px-2.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center justify-center gap-1.5 cursor-pointer"
                 >
-                  <Info className="w-3.5 h-3.5" />
-                  <span>คำอธิบายสี</span>
+                  <Info className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">
+                    {t("คำอธิบายสี", "Color Legend")}
+                  </span>
                 </button>
 
                 <button
@@ -1809,13 +2288,18 @@ export default function Public3DMap({
                     onToggleMockGps();
                     setControlsOpen(false);
                   }}
-                  className={`min-h-[36px] px-2.5 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${mockGpsEnabled
-                    ? "bg-amber-500 border-amber-600 text-white"
-                    : "bg-white border-slate-200 text-slate-700 hover:bg-amber-50"
-                    }`}
+                  className={`min-h-[36px] min-w-0 px-2.5 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                    mockGpsEnabled
+                      ? "bg-amber-500 border-amber-600 text-white"
+                      : "bg-white border-slate-200 text-slate-700 hover:bg-amber-50"
+                  }`}
                 >
-                  <Navigation className="w-3.5 h-3.5" />
-                  <span>{mockGpsEnabled ? "ปิดจำลอง" : "จำลอง GPS"}</span>
+                  <Navigation className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">
+                    {mockGpsEnabled
+                      ? t("ปิดจำลอง", "Stop Mock")
+                      : t("จำลอง GPS", "Mock GPS")}
+                  </span>
                 </button>
               </div>
             </div>
@@ -1836,19 +2320,25 @@ export default function Public3DMap({
               </div>
               <div className="min-w-0">
                 <h3 className="font-heading text-sm font-bold text-[#0F172A] leading-snug">
-                  {selectedCampusInfo.name}
+                  {translatePlaceName(selectedCampusInfo.name, lang)}
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  {CATEGORY_LABEL_TH[selectedCampusInfo.category] ||
-                    "อาคารภายใน รพ.สกลนคร"}{" "}
-                  • {selectedCampusInfo.levels} ชั้น (~{selectedCampusInfo.height} ม.)
+                  {(lang === "en"
+                    ? CATEGORY_LABEL_EN[selectedCampusInfo.category]
+                    : CATEGORY_LABEL_TH[selectedCampusInfo.category]) ||
+                    t(
+                      "อาคารภายใน รพ.สกลนคร",
+                      "Sakon Nakhon Hospital Building"
+                    )}{" "}
+                  • {formatFloorCount(selectedCampusInfo.levels, lang)} (~
+                  {formatDistance(selectedCampusInfo.height, lang)})
                 </p>
               </div>
             </div>
             <button
               type="button"
               onClick={() => setSelectedCampusInfo(null)}
-              aria-label="ปิดข้อมูลอาคาร"
+              aria-label={t("ปิดข้อมูลอาคาร", "Close building info")}
               className="w-8 h-8 rounded-lg hover:bg-slate-100 text-slate-400 flex items-center justify-center shrink-0 cursor-pointer"
             >
               <X className="w-4 h-4" />
@@ -1856,13 +2346,16 @@ export default function Public3DMap({
           </div>
           {selectedCampusInfo.indoor_guide ? (
             <p className="text-xs text-slate-700 leading-relaxed whitespace-pre-line max-h-40 overflow-y-auto bg-slate-50 rounded-xl p-2.5 border border-slate-100">
-              {selectedCampusInfo.indoor_guide}
+              {translateMultiline(selectedCampusInfo.indoor_guide, lang)}
             </p>
           ) : (
             <p className="text-xs text-slate-600 leading-relaxed flex items-start gap-1.5">
               <Navigation className="w-3.5 h-3.5 text-[#0F766E] shrink-0 mt-0.5" />
               <span>
-                สามารถเชื่อมจุดอาคารนี้เข้ากับระบบนำทางได้ที่หน้า Admin Map Editor
+                {t(
+                  "สามารถเชื่อมจุดอาคารนี้เข้ากับระบบนำทางได้ที่หน้า Admin Map Editor",
+                  "This building can be linked to the navigation system in the Admin Map Editor."
+                )}
               </span>
             </p>
           )}
@@ -1874,16 +2367,19 @@ export default function Public3DMap({
         <div className="absolute bottom-28 md:bottom-16 left-3 right-3 md:left-4 md:right-4 z-[420] flex justify-center pointer-events-none">
           <div className="pointer-events-auto max-w-lg w-full rounded-2xl bg-white/96 backdrop-blur border border-amber-300 shadow-xl px-4 py-3 space-y-2.5">
             <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-xs font-bold text-amber-800">
+              <div className="flex items-center gap-2 text-xs font-bold text-amber-800 min-w-0">
                 <Compass className="w-4 h-4 text-amber-600 shrink-0" />
                 <span>
-                  โหมดจำลองพิกัด 3D (คลิกบนพื้นที่แผนที่เพื่อวางจุดยืน หรือจำลองการเดิน)
+                  {t(
+                    "โหมดจำลองพิกัด 3D (คลิกบนพื้นที่แผนที่เพื่อวางจุดยืน หรือจำลองการเดิน)",
+                    "3D Mock GPS Mode (click the map to set position or simulate walking)"
+                  )}
                 </span>
               </div>
               <button
                 type="button"
                 onClick={onToggleMockGps}
-                aria-label="ปิดโหมดจำลองพิกัด"
+                aria-label={t("ปิดโหมดจำลองพิกัด", "Close Mock GPS mode")}
                 className="w-7 h-7 rounded-lg hover:bg-slate-100 text-slate-500 flex items-center justify-center shrink-0 cursor-pointer"
               >
                 <X className="w-4 h-4" />
@@ -1895,17 +2391,17 @@ export default function Public3DMap({
                 <button
                   type="button"
                   onClick={onToggleMockWalk}
-                  className="min-h-[40px] px-3 rounded-xl bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-bold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+                  className="min-h-[40px] px-3 rounded-xl bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-bold inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap cursor-pointer"
                 >
                   {isMockWalking ? (
                     <>
                       <Pause className="w-3.5 h-3.5" />
-                      <span>หยุดเดิน</span>
+                      <span>{t("หยุดเดิน", "Pause")}</span>
                     </>
                   ) : (
                     <>
                       <Play className="w-3.5 h-3.5" />
-                      <span>เดินตามเส้นทาง</span>
+                      <span>{t("เดินตามเส้นทาง", "Walk Route")}</span>
                     </>
                   )}
                 </button>
@@ -1917,7 +2413,10 @@ export default function Public3DMap({
                   step={1}
                   value={Math.round(mockWalkProgress)}
                   onChange={(e) => onChangeMockProgress(Number(e.target.value))}
-                  aria-label="เลื่อนตำแหน่งจำลองตามเส้นทาง"
+                  aria-label={t(
+                    "เลื่อนตำแหน่งจำลองตามเส้นทาง",
+                    "Scrub mock walk position along route"
+                  )}
                   className="flex-1 accent-[#0F766E] cursor-pointer"
                 />
 
@@ -1928,7 +2427,11 @@ export default function Public3DMap({
                 <button
                   type="button"
                   onClick={onResetMockWalk}
-                  title="รีเซ็ตไปจุดเริ่มต้นเส้นทาง"
+                  title={t("รีเซ็ตไปจุดเริ่มต้นเส้นทาง", "Reset to route start")}
+                  aria-label={t(
+                    "รีเซ็ตไปจุดเริ่มต้นเส้นทาง",
+                    "Reset to route start"
+                  )}
                   className="min-h-[40px] min-w-[40px] rounded-xl border border-slate-200 hover:bg-slate-100 text-slate-600 flex items-center justify-center shrink-0 cursor-pointer"
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
@@ -1936,7 +2439,10 @@ export default function Public3DMap({
               </div>
             ) : (
               <p className="text-xs text-slate-600">
-                เลือกอาคารปลายทางก่อน เพื่อใช้งานปุ่มจำลองเดินตามเส้นทาง (หรือคลิกบนแผนที่ 3D เพื่อกำหนดจุดยืนจำลองได้เลย)
+                {t(
+                  "เลือกอาคารปลายทางก่อน เพื่อใช้งานปุ่มจำลองเดินตามเส้นทาง (หรือคลิกบนแผนที่ 3D เพื่อกำหนดจุดยืนจำลองได้เลย)",
+                  "Select a destination building first to simulate walking along the route (or click the 3D map to set a mock position)."
+                )}
               </p>
             )}
           </div>
@@ -1951,13 +2457,15 @@ export default function Public3DMap({
         >
           {legendOpen && (
             <div className="mb-2 w-64 rounded-2xl bg-white/96 backdrop-blur-xl border border-black/[0.08] shadow-[0_12px_32px_rgba(15,23,42,0.16)] p-3 space-y-2 text-xs font-semibold text-slate-700">
-              <div className="flex items-center justify-between pb-1 border-b border-slate-100">
-                <span className="text-[#0F172A] font-bold">คำอธิบายสีแผนที่</span>
+              <div className="flex items-center justify-between pb-1 border-b border-slate-100 gap-2">
+                <span className="text-[#0F172A] font-bold truncate">
+                  {t("คำอธิบายสีแผนที่", "Map Color Legend")}
+                </span>
                 <button
                   type="button"
                   onClick={() => setLegendOpen(false)}
-                  aria-label="ปิดคำอธิบายสี"
-                  className="w-6 h-6 rounded-lg hover:bg-slate-100 text-slate-400 flex items-center justify-center cursor-pointer"
+                  aria-label={t("ปิดคำอธิบายสี", "Close color legend")}
+                  className="w-6 h-6 rounded-lg hover:bg-slate-100 text-slate-400 flex items-center justify-center shrink-0 cursor-pointer"
                 >
                   <X className="w-3.5 h-3.5" />
                 </button>
@@ -1969,42 +2477,56 @@ export default function Public3DMap({
                     .map((cat) => (
                       <span
                         key={`legend-3d-${cat.id}`}
-                        className="flex items-center gap-2"
+                        className="flex items-center gap-2 min-w-0"
                       >
                         <span
                           className="w-3 h-3 rounded-xs inline-block shrink-0 border border-black/10"
                           style={{ backgroundColor: cat.color_hex }}
                         />
-                        <span className="truncate">{cat.name}</span>
+                        <span className="truncate">
+                          {getCategoryName(cat, lang)}
+                        </span>
                       </span>
                     ))
                 ) : (
                   <>
-                    <span className="flex items-center gap-2">
+                    <span className="flex items-center gap-2 min-w-0">
                       <span className="w-3 h-3 rounded-xs bg-[#A61B29] inline-block shrink-0" />
-                      อาคารอุบัติเหตุฉุกเฉินฯ
+                      <span className="truncate">
+                        {t("อาคารอุบัติเหตุฉุกเฉินฯ", "Emergency & OPD Building")}
+                      </span>
                     </span>
-                    <span className="flex items-center gap-2">
+                    <span className="flex items-center gap-2 min-w-0">
                       <span className="w-3 h-3 rounded-xs bg-[#881337] inline-block shrink-0" />
-                      ตึกร่มเย็น
+                      <span className="truncate">
+                        {t("ตึกร่มเย็น", "Romyen Building")}
+                      </span>
                     </span>
-                    <span className="flex items-center gap-2">
+                    <span className="flex items-center gap-2 min-w-0">
                       <span className="w-3 h-3 rounded-xs bg-[#EAB308] inline-block shrink-0" />
-                      ตึกร่มธรรม
+                      <span className="truncate">
+                        {t("ตึกร่มธรรม", "Romtham Building")}
+                      </span>
                     </span>
-                    <span className="flex items-center gap-2">
+                    <span className="flex items-center gap-2 min-w-0">
                       <span className="w-3 h-3 rounded-xs bg-[#4A83B4] inline-block shrink-0" />
-                      อาคารหัวใจเพื่อแผ่นดิน
+                      <span className="truncate">
+                        {t("อาคารหัวใจเพื่อแผ่นดิน", "Heart Center Building")}
+                      </span>
                     </span>
                   </>
                 )}
-                <span className="flex items-center gap-2 pt-1 border-t border-slate-100">
+                <span className="flex items-center gap-2 pt-1 border-t border-slate-100 min-w-0">
                   <span className="w-4 border-t-2 border-dashed border-[#FB923C] inline-block shrink-0" />
-                  ทางเชื่อมมีหลังคา
+                  <span className="truncate">
+                    {t("ทางเชื่อมมีหลังคา", "Covered Walkway")}
+                  </span>
                 </span>
-                <span className="flex items-center gap-2">
+                <span className="flex items-center gap-2 min-w-0">
                   <span className="w-4 h-1.5 rounded-full bg-[#0EA5E9] inline-block shrink-0" />
-                  เส้นทางนำทาง
+                  <span className="truncate">
+                    {t("เส้นทางนำทาง", "Navigation Route")}
+                  </span>
                 </span>
               </div>
             </div>
@@ -2014,56 +2536,22 @@ export default function Public3DMap({
             <button
               type="button"
               onClick={() => setLegendOpen((prev) => !prev)}
-              title="คำอธิบายสี"
+              title={t("คำอธิบายสี", "Color Legend")}
               aria-expanded={legendOpen}
-              className={`h-9 px-3 rounded-xl border shadow-[0_4px_14px_rgba(15,23,42,0.10)] text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${legendOpen
-                ? "bg-[#0F766E] border-[#0F766E] text-white"
-                : "bg-white/92 backdrop-blur-xl border-black/[0.08] text-slate-700 hover:bg-white"
-                }`}
+              className={`h-9 px-3 rounded-xl border shadow-[0_4px_14px_rgba(15,23,42,0.10)] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer ${
+                legendOpen
+                  ? "bg-[#0F766E] border-[#0F766E] text-white"
+                  : "bg-white/92 backdrop-blur-xl border-black/[0.08] text-slate-700 hover:bg-white"
+              }`}
             >
-              <Info className="w-3.5 h-3.5" />
-              <span>คำอธิบายสี</span>
+              <Info className="w-3.5 h-3.5 shrink-0" />
+              <span>{t("คำอธิบายสี", "Color Legend")}</span>
             </button>
-
-            {/* Desktop 360° Free Orbit Controls */}
-            <div className="inline-flex items-center rounded-xl bg-white/92 backdrop-blur-xl border border-black/[0.08] shadow-[0_4px_14px_rgba(15,23,42,0.10)] p-0.5 gap-0.5">
-              <button
-                type="button"
-                onClick={() => handleStepRotate(-45)}
-                title="หมุนซ้าย 45° (คีย์ Q)"
-                aria-label="หมุนซ้าย 45 องศา"
-                className="w-8 h-8 rounded-lg hover:bg-slate-100 text-slate-700 flex items-center justify-center cursor-pointer"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setOrbitMode((prev) => !prev)}
-                title="เปิดโหมดลากคลิกซ้ายเพื่อหมุนรอบ 360° และเอียงมุมมอง (หรือคลิกขวา/Shift+ลากได้ตลอด)"
-                className={`h-8 px-2.5 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${orbitMode
-                  ? "bg-[#0F766E] text-white"
-                  : "text-slate-700 hover:bg-slate-100"
-                  }`}
-              >
-                <Orbit className="w-3.5 h-3.5" />
-                <span>หมุน 360°</span>
-                <span className="tabular-nums opacity-80 text-[11px]">
-                  {bearingDeg}°
-                </span>
-              </button>
-              <button
-                type="button"
-                onClick={() => handleStepRotate(45)}
-                title="หมุนขวา 45° (คีย์ E)"
-                aria-label="หมุนขวา 45 องศา"
-                className="w-8 h-8 rounded-lg hover:bg-slate-100 text-slate-700 flex items-center justify-center cursor-pointer"
-              >
-                <RotateCw className="w-3.5 h-3.5" />
-              </button>
-            </div>
           </div>
         </div>
       )}
     </div>
   );
 }
+
+export default memo(Public3DMap);

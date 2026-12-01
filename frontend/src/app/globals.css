@@ -28,6 +28,15 @@ h3,
   font-family: var(--font-prompt), "Prompt", var(--font-sarabun), sans-serif;
 }
 
+/* Prevent iOS Safari / Chrome auto-zoom when focusing inputs/selects/textareas on mobile */
+@media screen and (max-width: 768px) {
+  input,
+  textarea,
+  select {
+    font-size: 16px;
+  }
+}
+
 /* Hide scrollbars cleanly on horizontal chip rails while keeping touch scrolling smooth */
 .no-scrollbar::-webkit-scrollbar {
   display: none;

@@ -27,6 +27,7 @@ import {
   type Map3DOverridesPayload,
   type MapViewMode,
   type SakonHospital3DDataset,
+  type WalkwayLineOverride,
 } from "@/lib/hospital3d";
 import type {
   AdminEditorMode,
@@ -63,12 +64,22 @@ interface Admin3DMapEditorProps {
   showSatelliteUnderlay?: boolean;
   buildingOpacity?: number;
   onSelectBuilding3D?: (building: Building3DProps | null) => void;
+  onSelectElement?: (elementId: string) => void;
+  onSelectBaseElement?: (element: CustomMapElement) => void;
+  onDeselectAll?: () => void;
   onBeginTransform3D?: () => void;
   onLiveTransform3D?: (patch: Partial<Building3DOverride>) => void;
   onMapCenterChange?: (lat: number, lng: number) => void;
   onMapClick: (lat: number, lng: number) => void;
   onNodeClick: (node: MapNode) => void;
+  onDragNodeEnd?: (node: MapNode, newLat: number, newLng: number) => void;
   onEdgeClick: (edge: MapEdge) => void;
+  selectedWalkway?: WalkwayLineOverride | null;
+  onSelectWalkway?: (walkway: WalkwayLineOverride | null) => void;
+  onLiveWalkwayCoordsChange?: (coords: [number, number][]) => void;
+  isDrawingWalkway?: boolean;
+  draftWalkwayPoints?: [number, number][];
+  onWalkwayDrawClick?: (lat: number, lng: number) => void;
   splitTrackId?: number | null;
   onSplitTrackClick?: (trackId: number, lat: number, lng: number) => void;
   onRefresh?: () => void;
@@ -151,12 +162,22 @@ export default function Admin3DMapEditor({
   showSatelliteUnderlay = false,
   buildingOpacity = 0.92,
   onSelectBuilding3D,
+  onSelectElement,
+  onSelectBaseElement,
+  onDeselectAll,
   onBeginTransform3D,
   onLiveTransform3D,
   onMapCenterChange,
   onMapClick,
   onNodeClick,
+  onDragNodeEnd,
   onEdgeClick,
+  selectedWalkway = null,
+  onSelectWalkway,
+  onLiveWalkwayCoordsChange,
+  isDrawingWalkway = false,
+  draftWalkwayPoints = [],
+  onWalkwayDrawClick,
   splitTrackId = null,
   onSplitTrackClick,
   onRefresh,
@@ -167,13 +188,51 @@ export default function Admin3DMapEditor({
   const nodeMarkersRef = useRef<maplibregl.Marker[]>([]);
   const handleMarkersRef = useRef<maplibregl.Marker[]>([]);
   const vertexMarkersRef = useRef<maplibregl.Marker[]>([]);
+  const walkwayVertexMarkersRef = useRef<maplibregl.Marker[]>([]);
   const elementMarkerRef = useRef<maplibregl.Marker | null>(null);
   const onLiveVertexRingChangeRef = useRef(onLiveVertexRingChange);
   const onLiveTransformElementRef = useRef(onLiveTransformElement);
+  const onSelectElementRef = useRef(onSelectElement);
+  const onSelectBaseElementRef = useRef(onSelectBaseElement);
+  const onDeselectAllRef = useRef(onDeselectAll);
+  const onDragNodeEndRef = useRef(onDragNodeEnd);
+  const onSelectWalkwayRef = useRef(onSelectWalkway);
+  const onLiveWalkwayCoordsChangeRef = useRef(onLiveWalkwayCoordsChange);
+  const onWalkwayDrawClickRef = useRef(onWalkwayDrawClick);
+  const isDrawingWalkwayRef = useRef(isDrawingWalkway);
+  const edgesListRef = useRef(edges);
+  const [draggingNodeInfo, setDraggingNodeInfo] = useState<{
+    id: number;
+    name: string;
+    lat: number;
+    lng: number;
+  } | null>(null);
+
   useEffect(() => {
     onLiveVertexRingChangeRef.current = onLiveVertexRingChange;
     onLiveTransformElementRef.current = onLiveTransformElement;
-  }, [onLiveVertexRingChange, onLiveTransformElement]);
+    onSelectElementRef.current = onSelectElement;
+    onSelectBaseElementRef.current = onSelectBaseElement;
+    onDeselectAllRef.current = onDeselectAll;
+    onDragNodeEndRef.current = onDragNodeEnd;
+    onSelectWalkwayRef.current = onSelectWalkway;
+    onLiveWalkwayCoordsChangeRef.current = onLiveWalkwayCoordsChange;
+    onWalkwayDrawClickRef.current = onWalkwayDrawClick;
+    isDrawingWalkwayRef.current = isDrawingWalkway;
+    edgesListRef.current = edges;
+  }, [
+    onLiveVertexRingChange,
+    onLiveTransformElement,
+    onSelectElement,
+    onSelectBaseElement,
+    onDeselectAll,
+    onDragNodeEnd,
+    onSelectWalkway,
+    onLiveWalkwayCoordsChange,
+    onWalkwayDrawClick,
+    isDrawingWalkway,
+    edges,
+  ]);
   const controlsPopoverRef = useRef<HTMLDivElement | null>(null);
   const legendPopoverRef = useRef<HTMLDivElement | null>(null);
 
@@ -323,9 +382,17 @@ export default function Admin3DMapEditor({
     [nodes]
   );
 
-  const boundBuildings = useMemo(() => {
+  const effectiveDataset = useMemo(() => {
     if (!dataset) return null;
-    const effectiveDataset = apply3DOverrides(dataset, overrides3D);
+    return apply3DOverrides(dataset, overrides3D);
+  }, [dataset, overrides3D]);
+  const effectiveDatasetRef = useRef<SakonHospital3DDataset | null>(null);
+  useEffect(() => {
+    effectiveDatasetRef.current = effectiveDataset;
+  }, [effectiveDataset]);
+
+  const boundBuildings = useMemo(() => {
+    if (!effectiveDataset) return null;
     return bindMapNodesTo3DBuildings(
       effectiveDataset,
       buildingNodes,
@@ -335,8 +402,7 @@ export default function Admin3DMapEditor({
       selectedBuilding3DId ?? null
     );
   }, [
-    dataset,
-    overrides3D,
+    effectiveDataset,
     buildingNodes,
     translucentBuildings,
     mode,
@@ -425,9 +491,19 @@ export default function Admin3DMapEditor({
             data: (dataset.covered_walkway_lines ||
               EMPTY_FC) as unknown as GeoJSON.FeatureCollection,
           },
+          walkways: {
+            type: "geojson",
+            data: (dataset.walkways ||
+              EMPTY_FC) as unknown as GeoJSON.FeatureCollection,
+          },
           trees: {
             type: "geojson",
             data: (dataset.trees ||
+              EMPTY_FC) as unknown as GeoJSON.FeatureCollection,
+          },
+          entrances: {
+            type: "geojson",
+            data: (dataset.entrances ||
               EMPTY_FC) as unknown as GeoJSON.FeatureCollection,
           },
           buildings: {
@@ -441,6 +517,7 @@ export default function Admin3DMapEditor({
           adminEdges: { type: "geojson", data: EMPTY_FC },
           adminSurveys: { type: "geojson", data: EMPTY_FC },
           adminDraftPath: { type: "geojson", data: EMPTY_FC },
+          adminDraftWalkway: { type: "geojson", data: EMPTY_FC },
           ghostBlock3D: { type: "geojson", data: EMPTY_FC },
           transformGuides: { type: "geojson", data: EMPTY_FC },
         },
@@ -480,16 +557,39 @@ export default function Admin3DMapEditor({
             paint: { "fill-color": "#C6F6D5", "fill-opacity": 0.8 },
           },
           {
+            id: "greens-outline",
+            type: "line",
+            source: "greens",
+            paint: { "line-color": "#16A34A", "line-width": 1.8, "line-opacity": 0.85 },
+          },
+          {
             id: "water-fill",
             type: "fill",
             source: "water",
             paint: { "fill-color": "#BAE6FD", "fill-opacity": 0.92 },
           },
           {
+            id: "water-outline",
+            type: "line",
+            source: "water",
+            paint: { "line-color": "#0284C7", "line-width": 2, "line-opacity": 0.92 },
+          },
+          {
             id: "parking-fill",
             type: "fill",
             source: "parking",
             paint: { "fill-color": "#DCE5EF", "fill-opacity": 0.9 },
+          },
+          {
+            id: "parking-outline",
+            type: "line",
+            source: "parking",
+            paint: {
+              "line-color": "#2563EB",
+              "line-width": 1.8,
+              "line-dasharray": [2, 1.5],
+              "line-opacity": 0.9,
+            },
           },
           {
             id: "roads-internal",
@@ -499,15 +599,62 @@ export default function Admin3DMapEditor({
             paint: { "line-color": "#FFFFFF", "line-width": 6 },
           },
           {
+            id: "covered-walkway-selected",
+            type: "line",
+            source: "coveredWalkwayLines",
+            filter: ["==", ["get", "id"], "__none__"],
+            layout: { "line-cap": "round", "line-join": "round" },
+            paint: {
+              "line-color": "#0284C7",
+              "line-width": 11,
+              "line-opacity": 0.85,
+            },
+          },
+          {
             id: "covered-walkway-guide",
             type: "line",
             source: "coveredWalkwayLines",
             layout: { "line-cap": "round", "line-join": "round" },
             paint: {
-              "line-color": "#FDBA74",
-              "line-width": 4,
-              "line-opacity": 0.7,
-              "line-dasharray": [2, 1.5],
+              "line-color": "#FB923C",
+              "line-width": ["coalesce", ["get", "width_m"], 4.5],
+              "line-opacity": 0.9,
+              "line-dasharray": [2, 1.2],
+            },
+          },
+          {
+            id: "covered-walkway-hitbox",
+            type: "line",
+            source: "coveredWalkwayLines",
+            paint: {
+              "line-color": "#000000",
+              "line-width": 18,
+              "line-opacity": 0,
+            },
+          },
+          {
+            id: "admin-draft-walkway-line",
+            type: "line",
+            source: "adminDraftWalkway",
+            filter: ["==", ["geometry-type"], "LineString"],
+            layout: { "line-cap": "round", "line-join": "round" },
+            paint: {
+              "line-color": "#EA580C",
+              "line-width": 6,
+              "line-opacity": 0.95,
+              "line-dasharray": [2, 1.2],
+            },
+          },
+          {
+            id: "admin-draft-walkway-points",
+            type: "circle",
+            source: "adminDraftWalkway",
+            filter: ["==", ["geometry-type"], "Point"],
+            paint: {
+              "circle-radius": 6.5,
+              "circle-color": "#EA580C",
+              "circle-stroke-width": 2.5,
+              "circle-stroke-color": "#FFFFFF",
             },
           },
           // Survey tracks (Distinct per-track colors + thicker highlight when in Split mode)
@@ -621,6 +768,18 @@ export default function Admin3DMapEditor({
               "fill-extrusion-base": ["coalesce", ["get", "base_height"], 2],
               "fill-extrusion-opacity": 0.88,
               "fill-extrusion-vertical-gradient": true,
+            },
+          },
+          // Covered 3D Walkways Canopy (ทางเชื่อมมีหลังคา)
+          {
+            id: "walkways-3d",
+            type: "fill-extrusion",
+            source: "walkways",
+            paint: {
+              "fill-extrusion-color": ["coalesce", ["get", "color"], "#FDBA74"],
+              "fill-extrusion-height": ["coalesce", ["get", "height"], 4.0],
+              "fill-extrusion-base": ["coalesce", ["get", "base_height"], 2.6],
+              "fill-extrusion-opacity": 0.65,
             },
           },
           // Solid 3D Buildings (opacity 0.92; highlights selected building in customize_3d mode)
@@ -737,6 +896,35 @@ export default function Admin3DMapEditor({
               "text-halo-width": 2,
             },
           },
+          // Parking, Water & Custom Freeform Text Labels
+          {
+            id: "admin-entrances-labels",
+            type: "symbol",
+            source: "entrances",
+            minzoom: 15.5,
+            layout: {
+              "text-field": ["get", "name"],
+              "text-font": ["Noto Sans Bold"],
+              "text-size": 11,
+              "text-max-width": 10,
+              "text-anchor": "center",
+              "text-allow-overlap": true,
+              "text-padding": 3,
+            },
+            paint: {
+              "text-color": [
+                "match",
+                ["get", "kind"],
+                "parking",
+                "#1D4ED8",
+                "water",
+                "#0369A1",
+                "#0F766E",
+              ],
+              "text-halo-color": "#FFFFFF",
+              "text-halo-width": 2.2,
+            },
+          },
         ],
       },
     });
@@ -768,6 +956,56 @@ export default function Admin3DMapEditor({
       if (modeRef.current === "toggle_edge" || modeRef.current === "delete") {
         map.getCanvas().style.cursor = "pointer";
       }
+    });
+
+    map.on("mouseenter", "covered-walkway-hitbox", () => {
+      if (
+        !isDrawingWalkwayRef.current &&
+        !isPlacingBlock3DRef.current &&
+        modeRef.current !== "connect_edge" &&
+        modeRef.current !== "delete" &&
+        modeRef.current !== "draw_path"
+      ) {
+        map.getCanvas().style.cursor = "pointer";
+      }
+    });
+
+    map.on("mouseleave", "covered-walkway-hitbox", () => {
+      if (isDrawingWalkwayRef.current || modeRef.current === "add_node" || modeRef.current === "draw_path") {
+        map.getCanvas().style.cursor = "crosshair";
+      } else {
+        map.getCanvas().style.cursor = "";
+      }
+    });
+
+    map.on("click", "covered-walkway-hitbox", (e) => {
+      if (
+        modeRef.current === "select" ||
+        isDrawingWalkwayRef.current ||
+        isPlacingBlock3DRef.current ||
+        modeRef.current === "connect_edge" ||
+        modeRef.current === "delete" ||
+        modeRef.current === "draw_path"
+      ) {
+        return;
+      }
+      const feat = e.features?.[0];
+      const wlId = typeof feat?.properties?.id === "string" ? feat.properties.id : null;
+      if (!wlId) return;
+      const fullFeat = effectiveDatasetRef.current?.covered_walkway_lines?.features.find(
+        (f) => f.properties.id === wlId
+      );
+      if (!fullFeat) return;
+      e.originalEvent.stopPropagation();
+      onSelectWalkwayRef.current?.({
+        id: fullFeat.properties.id,
+        name: fullFeat.properties.name || "ทางเชื่อมมีหลังคา",
+        width_m: (fullFeat.properties as { width_m?: number }).width_m ?? 4.5,
+        coordinates: fullFeat.geometry.coordinates.map(([lng, lat]) => [
+          Number(lng.toFixed(6)),
+          Number(lat.toFixed(6)),
+        ]),
+      });
     });
 
     map.on("mouseleave", "admin-edges-hitbox", () => {
@@ -818,8 +1056,31 @@ export default function Admin3DMapEditor({
       });
     }
 
-    // Ghost 3D Block Preview follows cursor in real time via direct GeoJSONSource.setData (zero React re-render)
+    // Ghost 3D Block Preview + Select Mode Hover Cursor Feedback
+    let lastSelectHoverAt = 0;
     map.on("mousemove", (e) => {
+      if (modeRef.current === "select" && !isDrawingWalkwayRef.current) {
+        const now = performance.now();
+        if (now - lastSelectHoverAt >= 60) {
+          lastSelectHoverAt = now;
+          const anyHit = map.queryRenderedFeatures(e.point, {
+            layers: [
+              "trees-3d",
+              "admin-entrances-labels",
+              "covered-walkway-hitbox",
+              "admin-edges-hitbox",
+              "buildings-3d-solid",
+              "buildings-3d-translucent",
+              "walkways-3d",
+              "parking-fill",
+              "greens-fill",
+              "water-fill",
+            ],
+          });
+          map.getCanvas().style.cursor = anyHit.length > 0 ? "pointer" : "";
+        }
+        return;
+      }
       if (modeRef.current !== "customize_3d" || !isPlacingBlock3DRef.current) {
         return;
       }
@@ -875,6 +1136,10 @@ export default function Admin3DMapEditor({
     });
 
     map.on("click", (e) => {
+      if (isDrawingWalkwayRef.current) {
+        onWalkwayDrawClickRef.current?.(e.lngLat.lat, e.lngLat.lng);
+        return;
+      }
       if (splitTrackIdRef.current !== null) {
         onSplitTrackClickRef.current?.(
           splitTrackIdRef.current,
@@ -882,6 +1147,220 @@ export default function Admin3DMapEditor({
           e.lngLat.lng
         );
         return;
+      }
+
+      // === UNIVERSAL SELECT / EDIT MODE (Strict 6-Level Hit-Testing Priority) ===
+      // (Priority 1: Vertex/Transform Handles & Priority 2: Map Nodes are HTML Markers above canvas)
+      if (modeRef.current === "select") {
+        const extractElementFromFeature = (
+          feat: maplibregl.MapGeoJSONFeature,
+          kind: CustomMapElement["kind"]
+        ): CustomMapElement | null => {
+          const id =
+            typeof feat.properties?.id === "string"
+              ? feat.properties.id
+              : `${kind}-${Date.now()}`;
+          const name =
+            typeof feat.properties?.name === "string"
+              ? feat.properties.name
+              : kind === "parking"
+              ? "ลานจอดรถ"
+              : kind === "water"
+              ? "สระน้ำ"
+              : kind === "green"
+              ? "สนามหญ้า"
+              : kind === "tree"
+              ? "ต้นไม้"
+              : kind === "walkway"
+              ? "ทางเชื่อมมีหลังคา"
+              : "ป้ายข้อความ";
+          if (feat.geometry.type === "Point") {
+            const [pLng, pLat] = feat.geometry.coordinates as [number, number];
+            return {
+              id,
+              kind,
+              name,
+              center_lat: Number(pLat.toFixed(6)),
+              center_lng: Number(pLng.toFixed(6)),
+            };
+          }
+          if (feat.geometry.type === "Polygon") {
+            const rawRing = (feat.geometry.coordinates[0] || []) as [number, number][];
+            const openRing =
+              rawRing.length > 3 &&
+              rawRing[0][0] === rawRing[rawRing.length - 1][0] &&
+              rawRing[0][1] === rawRing[rawRing.length - 1][1]
+                ? rawRing.slice(0, -1)
+                : rawRing;
+            if (openRing.length < 3) return null;
+            let sumLng = 0;
+            let sumLat = 0;
+            for (const [x, y] of openRing) {
+              sumLng += x;
+              sumLat += y;
+            }
+            const cLng = Number((sumLng / openRing.length).toFixed(6));
+            const cLat = Number((sumLat / openRing.length).toFixed(6));
+            return {
+              id,
+              kind,
+              name,
+              center_lat: cLat,
+              center_lng: cLng,
+              height:
+                typeof feat.properties?.height === "number"
+                  ? feat.properties.height
+                  : kind === "tree"
+                  ? 6.5
+                  : kind === "walkway"
+                  ? 4.0
+                  : undefined,
+              base_height:
+                typeof feat.properties?.base_height === "number"
+                  ? feat.properties.base_height
+                  : kind === "tree"
+                  ? 2
+                  : kind === "walkway"
+                  ? 2.6
+                  : undefined,
+              radius_m: kind === "tree" ? 3.5 : undefined,
+              color:
+                typeof feat.properties?.color === "string"
+                  ? feat.properties.color
+                  : undefined,
+              polygon_ring:
+                kind === "tree"
+                  ? undefined
+                  : openRing.map(([x, y]) => [
+                      Number(x.toFixed(6)),
+                      Number(y.toFixed(6)),
+                    ]),
+            };
+          }
+          return null;
+        };
+
+        const selectElementHit = (
+          feat: maplibregl.MapGeoJSONFeature,
+          kind: CustomMapElement["kind"]
+        ) => {
+          const fid = typeof feat.properties?.id === "string" ? feat.properties.id : "";
+          if (fid.startsWith("el-")) {
+            onSelectElementRef.current?.(fid);
+            return true;
+          }
+          const promoted = extractElementFromFeature(feat, kind);
+          if (promoted) {
+            onSelectBaseElementRef.current?.(promoted);
+            return true;
+          }
+          return false;
+        };
+
+        // Priority 3: Trees, Decorative Point Labels & 3D Raised Orange Canopy Blocks (walkways-3d)
+        const p3Hits = map.queryRenderedFeatures(e.point, {
+          layers: ["trees-3d", "admin-entrances-labels", "walkways-3d"],
+        });
+        if (p3Hits.length > 0) {
+          const top = p3Hits[0];
+          const kind: CustomMapElement["kind"] =
+            top.layer.id === "trees-3d"
+              ? "tree"
+              : top.layer.id === "walkways-3d"
+              ? "walkway"
+              : "label";
+          if (selectElementHit(top, kind)) return;
+        }
+
+        // Priority 4: Orange Walkways & Blue Edges
+        const wlHits = map.queryRenderedFeatures(e.point, {
+          layers: ["covered-walkway-hitbox"],
+        });
+        if (wlHits.length > 0) {
+          const wlId =
+            typeof wlHits[0].properties?.id === "string"
+              ? wlHits[0].properties.id
+              : null;
+          if (wlId) {
+            const fullFeat =
+              effectiveDatasetRef.current?.covered_walkway_lines?.features.find(
+                (f) => f.properties.id === wlId
+              );
+            if (fullFeat) {
+              onSelectWalkwayRef.current?.({
+                id: fullFeat.properties.id,
+                name: fullFeat.properties.name || "ทางเชื่อมมีหลังคา",
+                width_m:
+                  (fullFeat.properties as { width_m?: number }).width_m ?? 4.5,
+                coordinates: fullFeat.geometry.coordinates.map(([lng, lat]) => [
+                  Number(lng.toFixed(6)),
+                  Number(lat.toFixed(6)),
+                ]),
+              });
+              return;
+            }
+          }
+        }
+
+        const edgeHits = map.queryRenderedFeatures(e.point, {
+          layers: ["admin-edges-hitbox"],
+        });
+        if (edgeHits.length > 0) {
+          const edgeId = Number(edgeHits[0].properties?.id);
+          const edge = edgesByIdRef.current.get(edgeId);
+          if (edge) {
+            onEdgeClickRef.current(edge);
+            return;
+          }
+        }
+
+        // Priority 5: 3D Buildings
+        const bldgHits = map.queryRenderedFeatures(e.point, {
+          layers: ["buildings-3d-solid", "buildings-3d-translucent"],
+        });
+        if (bldgHits.length > 0) {
+          const feat = bldgHits[0];
+          const bId = feat.properties?.id ? String(feat.properties.id) : null;
+          if (bId) {
+            const fullProps =
+              buildingPropsByIdRef.current.get(bId) ||
+              (feat.properties as unknown as Building3DProps);
+            onSelectBuilding3DRef.current?.(fullProps);
+            return;
+          }
+        }
+
+        // Priority 6: Zones (Parking, Water, Grass)
+        const zoneHits = map.queryRenderedFeatures(e.point, {
+          layers: ["parking-fill", "water-fill", "greens-fill"],
+        });
+        if (zoneHits.length > 0) {
+          const top = zoneHits[0];
+          const kind: CustomMapElement["kind"] =
+            top.layer.id === "parking-fill"
+              ? "parking"
+              : top.layer.id === "water-fill"
+              ? "water"
+              : "green";
+          if (selectElementHit(top, kind)) return;
+        }
+
+        // Empty ground click -> deselect everything cleanly
+        onDeselectAllRef.current?.();
+        return;
+      }
+
+      // If user clicked an orange walkway hitbox in non-select mode, let the hitbox handler own it
+      if (
+        !isPlacingBlock3DRef.current &&
+        modeRef.current !== "connect_edge" &&
+        modeRef.current !== "delete" &&
+        modeRef.current !== "draw_path"
+      ) {
+        const wlHits = map.queryRenderedFeatures(e.point, {
+          layers: ["covered-walkway-hitbox"],
+        });
+        if (wlHits.length > 0) return;
       }
       if (modeRef.current === "add_node" || modeRef.current === "draw_path") {
         onMapClickRef.current(e.lngLat.lat, e.lngLat.lng);
@@ -900,6 +1379,27 @@ export default function Admin3DMapEditor({
           layers: ["buildings-3d-solid", "buildings-3d-translucent"],
         });
         if (hits.length > 0) return;
+
+        // Check if admin clicked directly on a custom campus element (parking, grass, water, walkway, tree, label)
+        const elemHits = map.queryRenderedFeatures(e.point, {
+          layers: [
+            "walkways-3d",
+            "trees-3d",
+            "parking-fill",
+            "greens-fill",
+            "water-fill",
+            "admin-entrances-labels",
+          ],
+        });
+        const matchedCustom = elemHits.find(
+          (f) =>
+            typeof f.properties?.id === "string" &&
+            f.properties.id.startsWith("el-")
+        );
+        if (matchedCustom && typeof matchedCustom.properties?.id === "string") {
+          onSelectElementRef.current?.(matchedCustom.properties.id);
+          return;
+        }
         onMapClickRef.current(e.lngLat.lat, e.lngLat.lng);
       }
     });
@@ -923,12 +1423,12 @@ export default function Admin3DMapEditor({
     };
   }, [dataset]);
 
-  // Sync Satellite Underlay & Live 3D Building Opacity (Mode 6 rooftop alignment helper)
+  // Sync Satellite Underlay & Live 3D Building Opacity (works in Select & 3D Studio modes)
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
 
-    const satOn = mode === "customize_3d" && showSatelliteUnderlay;
+    const satOn = showSatelliteUnderlay;
     if (map.getLayer("satellite-underlay")) {
       map.setPaintProperty("satellite-underlay", "raster-opacity", satOn ? 1 : 0);
     }
@@ -936,20 +1436,20 @@ export default function Admin3DMapEditor({
       map.setPaintProperty("campus-ground", "fill-opacity", satOn ? 0 : 1);
     }
     if (map.getLayer("greens-fill")) {
-      map.setPaintProperty("greens-fill", "fill-opacity", satOn ? 0 : 0.8);
+      map.setPaintProperty("greens-fill", "fill-opacity", satOn ? 0.42 : 0.8);
     }
     if (map.getLayer("water-fill")) {
-      map.setPaintProperty("water-fill", "fill-opacity", satOn ? 0 : 0.92);
+      map.setPaintProperty("water-fill", "fill-opacity", satOn ? 0.52 : 0.92);
     }
     if (map.getLayer("parking-fill")) {
-      map.setPaintProperty("parking-fill", "fill-opacity", satOn ? 0 : 0.9);
+      map.setPaintProperty("parking-fill", "fill-opacity", satOn ? 0.48 : 0.9);
     }
     if (map.getLayer("roads-internal")) {
       map.setPaintProperty("roads-internal", "line-opacity", satOn ? 0.25 : 1);
     }
     if (map.getLayer("buildings-3d-solid")) {
       const targetOpacity =
-        mode === "customize_3d"
+        mode === "customize_3d" || mode === "select"
           ? Math.max(0.2, Math.min(1, buildingOpacity))
           : 0.92;
       map.setPaintProperty(
@@ -1083,9 +1583,11 @@ export default function Admin3DMapEditor({
     }
   }, [mode, isPlacingBlock3D, mapReady]);
 
-  // Interactive 3D Transform Handles (Move + 4 Edge Resize + Rotate) in Mode 6 (hidden while Vertex Editor is active)
+  // Interactive 3D Transform Handles (Move + 4 Edge Resize + Rotate) in Select & 3D Studio modes
   const selectedIdForHandles =
-    mode === "customize_3d" && !isPlacingBlock3D && !editVertices3D
+    (mode === "customize_3d" || mode === "select") &&
+    !isPlacingBlock3D &&
+    !editVertices3D
       ? selected3D?.id ?? null
       : null;
 
@@ -1361,7 +1863,7 @@ export default function Admin3DMapEditor({
       | undefined;
 
     if (
-      mode !== "customize_3d" ||
+      (mode !== "customize_3d" && mode !== "select") ||
       !selected3D ||
       handleMarkersRef.current.length < 6
     ) {
@@ -1446,6 +1948,7 @@ export default function Admin3DMapEditor({
       syncSource("greens", effectiveDataset.greens);
       syncSource("water", effectiveDataset.water);
       syncSource("walkways", effectiveDataset.walkways);
+      syncSource("coveredWalkwayLines", effectiveDataset.covered_walkway_lines || EMPTY_FC);
       syncSource("trees", effectiveDataset.trees || EMPTY_FC);
       syncSource("entrances", effectiveDataset.entrances);
     }
@@ -1460,7 +1963,7 @@ export default function Admin3DMapEditor({
     if (
       !map ||
       !mapReady ||
-      mode !== "customize_3d" ||
+      (mode !== "customize_3d" && mode !== "select") ||
       !editVertices3D ||
       !activeVertexRing ||
       activeVertexRing.length < 3
@@ -1575,7 +2078,9 @@ export default function Admin3DMapEditor({
 
   // Draggable Center Move Handle for Selected Custom Campus Element (parking/green/water/walkway/tree/label)
   const selectedElementId =
-    mode === "customize_3d" && !editVertices3D && selectedElement
+    (mode === "customize_3d" || mode === "select") &&
+    !editVertices3D &&
+    selectedElement
       ? selectedElement.id
       : null;
   const selectedElementRef = useRef(selectedElement);
@@ -1783,7 +2288,157 @@ export default function Admin3DMapEditor({
     src.setData({ type: "FeatureCollection", features });
   }, [draftPathPoints, mapReady]);
 
-  // Sync Interactive Admin Node Markers (clickable in all modes!)
+  // Sync Orange Walkway Highlight, Draft Walkway Drawing, and Interactive Vertex Handles
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady) return;
+    if (map.getLayer("covered-walkway-selected")) {
+      map.setFilter("covered-walkway-selected", [
+        "==",
+        ["get", "id"],
+        selectedWalkway?.id ?? "__none__",
+      ]);
+    }
+  }, [selectedWalkway?.id, mapReady]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady) return;
+    const src = map.getSource("adminDraftWalkway") as
+      | maplibregl.GeoJSONSource
+      | undefined;
+    if (!src) return;
+    if (!isDrawingWalkway || draftWalkwayPoints.length === 0) {
+      src.setData(EMPTY_FC);
+      return;
+    }
+    const features: GeoJSON.Feature[] = [];
+    if (draftWalkwayPoints.length >= 2) {
+      features.push({
+        type: "Feature",
+        properties: { kind: "line" },
+        geometry: {
+          type: "LineString",
+          coordinates: draftWalkwayPoints,
+        },
+      });
+    }
+    draftWalkwayPoints.forEach((pt, idx) => {
+      features.push({
+        type: "Feature",
+        properties: { index: idx + 1 },
+        geometry: { type: "Point", coordinates: pt },
+      });
+    });
+    src.setData({ type: "FeatureCollection", features });
+  }, [isDrawingWalkway, draftWalkwayPoints, mapReady]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    for (const m of walkwayVertexMarkersRef.current) m.remove();
+    walkwayVertexMarkersRef.current = [];
+
+    if (!map || !mapReady || !selectedWalkway || selectedWalkway.coordinates.length < 2) {
+      return;
+    }
+
+    const coords = selectedWalkway.coordinates;
+    const canvas = map.getCanvas();
+
+    // 1. Draggable Orange Vertex Handles (right-click to remove bend if > 2 points)
+    coords.forEach(([vLng, vLat], idx) => {
+      const el = document.createElement("div");
+      el.title = `จุดที่ ${idx + 1} — ลากเพื่อดัดเส้นส้ม${
+        coords.length > 2 ? " (คลิกขวาเพื่อลบจุดนี้)" : ""
+      }`;
+      el.style.width = "18px";
+      el.style.height = "18px";
+      el.style.touchAction = "none";
+      el.className = "flex items-center justify-center select-none";
+      el.innerHTML = `<div style="width:16px;height:16px;border-radius:9999px;background:#EA580C;border:2.5px solid #FFFFFF;box-shadow:0 2px 8px rgba(15,23,42,0.45);cursor:grab;"></div>`;
+
+      el.addEventListener("pointerdown", (ev) => {
+        if (ev.button === 2) return;
+        ev.stopPropagation();
+        ev.preventDefault();
+        map.dragPan.disable();
+        map.dragRotate.disable();
+        map.doubleClickZoom.disable();
+        onBeginTransform3DRef.current?.();
+        const baseCoords = coords.map(([a, b]) => [a, b] as [number, number]);
+
+        const onMove = (me: PointerEvent) => {
+          me.preventDefault();
+          const r = canvas.getBoundingClientRect();
+          const ll = map.unproject([me.clientX - r.left, me.clientY - r.top]);
+          const next = baseCoords.map(([a, b]) => [a, b] as [number, number]);
+          next[idx] = [Number(ll.lng.toFixed(6)), Number(ll.lat.toFixed(6))];
+          onLiveWalkwayCoordsChangeRef.current?.(next);
+        };
+        const onUp = () => {
+          window.removeEventListener("pointermove", onMove);
+          window.removeEventListener("pointerup", onUp);
+          window.removeEventListener("pointercancel", onUp);
+          map.dragPan.enable();
+          map.dragRotate.enable();
+          map.doubleClickZoom.enable();
+        };
+        window.addEventListener("pointermove", onMove, { passive: false });
+        window.addEventListener("pointerup", onUp);
+        window.addEventListener("pointercancel", onUp);
+      });
+
+      el.addEventListener("contextmenu", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (coords.length <= 2) return;
+        onBeginTransform3DRef.current?.();
+        const next = coords.filter((_, i) => i !== idx);
+        onLiveWalkwayCoordsChangeRef.current?.(next);
+      });
+      el.addEventListener("click", (ev) => ev.stopPropagation());
+
+      const marker = new maplibregl.Marker({ element: el, anchor: "center" })
+        .setLngLat([vLng, vLat])
+        .addTo(map);
+      walkwayVertexMarkersRef.current.push(marker);
+    });
+
+    // 2. Clickable "+" Midpoint Handles to insert new bend vertices along the orange line
+    for (let i = 0; i < coords.length - 1; i++) {
+      const a = coords[i];
+      const b = coords[i + 1];
+      const midLng = Number(((a[0] + b[0]) / 2).toFixed(6));
+      const midLat = Number(((a[1] + b[1]) / 2).toFixed(6));
+
+      const mel = document.createElement("button");
+      mel.type = "button";
+      mel.title = "คลิกเพื่อเพิ่มจุดหักมุมใหม่บนเส้นส้ม";
+      mel.style.width = "16px";
+      mel.style.height = "16px";
+      mel.className = "flex items-center justify-center select-none cursor-pointer";
+      mel.innerHTML = `<div style="width:15px;height:15px;border-radius:9999px;background:rgba(255,255,255,0.95);border:1.8px solid #EA580C;color:#EA580C;font-size:11px;font-weight:800;line-height:1;display:flex;align-items:center;justify-content:center;box-shadow:0 1px 4px rgba(15,23,42,0.35);">+</div>`;
+      mel.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        onBeginTransform3DRef.current?.();
+        const next = [...coords];
+        next.splice(i + 1, 0, [midLng, midLat]);
+        onLiveWalkwayCoordsChangeRef.current?.(next);
+      });
+
+      const mMarker = new maplibregl.Marker({ element: mel, anchor: "center" })
+        .setLngLat([midLng, midLat])
+        .addTo(map);
+      walkwayVertexMarkersRef.current.push(mMarker);
+    }
+
+    return () => {
+      for (const m of walkwayVertexMarkersRef.current) m.remove();
+      walkwayVertexMarkersRef.current = [];
+    };
+  }, [selectedWalkway, mapReady]);
+
+  // Sync Interactive Admin Node Markers (clickable + smooth Drag & Drop in add_node mode!)
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
@@ -1793,6 +2448,10 @@ export default function Admin3DMapEditor({
 
     // Hide node pins in customize_3d mode so clicking 3D buildings/wings is unobstructed
     if (mode === "customize_3d") return;
+
+    const canvas = map.getCanvas();
+    const canDragNodes =
+      (mode === "select" || mode === "add_node") && !isDrawingWalkway;
 
     for (const node of nodes) {
       const isSelectedSource = selectedSourceNodeId === node.id;
@@ -1807,29 +2466,137 @@ export default function Admin3DMapEditor({
 
       const el = document.createElement("button");
       el.type = "button";
-      el.title = `#${node.id} ${node.name || (node.is_building ? "อาคาร" : "จุดแยกทางเดิน")
-        }`;
+      el.title = `#${node.id} ${
+        node.name || (node.is_building ? "อาคาร" : "จุดแยกทางเดิน")
+      }${canDragNodes ? " (ลากเพื่อย้ายตำแหน่ง / คลิกเพื่อแก้ไข)" : ""}`;
       el.style.width = `${size}px`;
       el.style.height = `${size}px`;
-      el.className = "relative flex items-center justify-center cursor-pointer";
+      if (canDragNodes) {
+        el.style.touchAction = "none";
+      }
+      el.className = `relative flex items-center justify-center ${
+        canDragNodes ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"
+      }`;
       el.innerHTML = `
-        ${isSelectedSource
-          ? `<span style="position:absolute;inset:-6px;border-radius:9999px;border:3px solid #F59E0B;opacity:0.9;"></span>`
-          : ""
+        ${
+          isSelectedSource
+            ? `<span style="position:absolute;inset:-6px;border-radius:9999px;border:3px solid #F59E0B;opacity:0.9;"></span>`
+            : ""
         }
         <span style="width:${size}px;height:${size}px;border-radius:9999px;background:${bg};border:2.5px solid #FFFFFF;box-shadow:0 2px 8px rgba(15,23,42,0.45);display:block;"></span>
       `;
-      el.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        onNodeClickRef.current(node);
-      });
 
       const marker = new maplibregl.Marker({ element: el, anchor: "center" })
         .setLngLat([node.lng, node.lat])
         .addTo(map);
+
+      let draggedRecently = false;
+
+      if (canDragNodes) {
+        el.addEventListener("pointerdown", (ev) => {
+          if (ev.button === 2) return;
+          ev.stopPropagation();
+          const startX = ev.clientX;
+          const startY = ev.clientY;
+          let isDragging = false;
+          let latestLat = node.lat;
+          let latestLng = node.lng;
+
+          const updateEdgesLive = (movingLat: number, movingLng: number) => {
+            const edgeSrc = map.getSource("adminEdges") as
+              | maplibregl.GeoJSONSource
+              | undefined;
+            if (!edgeSrc) return;
+            const features: GeoJSON.Feature[] = [];
+            for (const edge of edgesListRef.current) {
+              const from = nodeById.get(edge.from_node);
+              const to = nodeById.get(edge.to_node);
+              if (!from || !to) continue;
+              const fromCoord: [number, number] =
+                edge.from_node === node.id
+                  ? [movingLng, movingLat]
+                  : [from.lng, from.lat];
+              const toCoord: [number, number] =
+                edge.to_node === node.id
+                  ? [movingLng, movingLat]
+                  : [to.lng, to.lat];
+              features.push({
+                type: "Feature",
+                properties: {
+                  id: edge.id,
+                  is_active: edge.is_active,
+                  distance_m: edge.distance_m,
+                },
+                geometry: {
+                  type: "LineString",
+                  coordinates: [fromCoord, toCoord],
+                },
+              });
+            }
+            edgeSrc.setData({ type: "FeatureCollection", features });
+          };
+
+          const onMove = (me: PointerEvent) => {
+            if (!isDragging) {
+              if (Math.hypot(me.clientX - startX, me.clientY - startY) < 5) {
+                return;
+              }
+              isDragging = true;
+              draggedRecently = true;
+              map.dragPan.disable();
+              map.dragRotate.disable();
+              map.doubleClickZoom.disable();
+              canvas.style.cursor = "grabbing";
+            }
+            me.preventDefault();
+            const r = canvas.getBoundingClientRect();
+            const ll = map.unproject([me.clientX - r.left, me.clientY - r.top]);
+            latestLat = Number(ll.lat.toFixed(6));
+            latestLng = Number(ll.lng.toFixed(6));
+            marker.setLngLat([latestLng, latestLat]);
+            updateEdgesLive(latestLat, latestLng);
+            setDraggingNodeInfo({
+              id: node.id,
+              name: node.name || (node.is_building ? "อาคาร" : "จุดแยกทางเดิน"),
+              lat: latestLat,
+              lng: latestLng,
+            });
+          };
+
+          const onUp = () => {
+            window.removeEventListener("pointermove", onMove);
+            window.removeEventListener("pointerup", onUp);
+            window.removeEventListener("pointercancel", onUp);
+            window.removeEventListener("blur", onUp);
+            if (isDragging) {
+              map.dragPan.enable();
+              map.dragRotate.enable();
+              map.doubleClickZoom.enable();
+              canvas.style.cursor = "crosshair";
+              setDraggingNodeInfo(null);
+              onDragNodeEndRef.current?.(node, latestLat, latestLng);
+              window.setTimeout(() => {
+                draggedRecently = false;
+              }, 80);
+            }
+          };
+
+          window.addEventListener("pointermove", onMove, { passive: false });
+          window.addEventListener("pointerup", onUp);
+          window.addEventListener("pointercancel", onUp);
+          window.addEventListener("blur", onUp);
+        });
+      }
+
+      el.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        if (draggedRecently) return;
+        onNodeClickRef.current(node);
+      });
+
       nodeMarkersRef.current.push(marker);
     }
-  }, [nodes, selectedSourceNodeId, mode, mapReady]);
+  }, [nodes, nodeById, selectedSourceNodeId, mode, isDrawingWalkway, mapReady]);
 
   const handleToggleTilt = useCallback(() => {
     const map = mapRef.current;
@@ -1860,6 +2627,18 @@ export default function Admin3DMapEditor({
   return (
     <div className="relative w-full h-full bg-[#E6EDF4]">
       <div ref={containerRef} className="w-full h-full" />
+
+      {draggingNodeInfo && (
+        <div className="pointer-events-none absolute bottom-14 left-1/2 -translate-x-1/2 z-[430] rounded-full bg-slate-900/92 text-white px-4 py-1.5 shadow-xl border border-white/15 flex items-center gap-2 text-xs font-semibold whitespace-nowrap">
+          <span className="w-2 h-2 rounded-full bg-sky-400 animate-pulse shrink-0" />
+          <span className="truncate max-w-[180px]">
+            กำลังย้าย #{draggingNodeInfo.id} {draggingNodeInfo.name}
+          </span>
+          <span className="font-mono text-[11px] text-sky-200 tabular-nums">
+            {draggingNodeInfo.lat.toFixed(6)}, {draggingNodeInfo.lng.toFixed(6)}
+          </span>
+        </div>
+      )}
 
       {!mapReady && (
         <div className="absolute inset-0 z-10 bg-[#E6EDF4] flex flex-col items-center justify-center gap-2 text-slate-600">
@@ -2071,43 +2850,6 @@ export default function Admin3DMapEditor({
             <Info className="w-3.5 h-3.5" />
             <span>คำอธิบายสี</span>
           </button>
-
-          {/* Desktop 360° Free Orbit Controls */}
-          <div className="hidden sm:inline-flex items-center rounded-xl bg-white/95 backdrop-blur border border-slate-200 shadow-md p-0.5 gap-0.5">
-            <button
-              type="button"
-              onClick={() => handleStepRotate(-45)}
-              title="หมุนซ้าย 45° (คีย์ Q)"
-              aria-label="หมุนซ้าย 45 องศา"
-              className="w-8 h-8 rounded-lg hover:bg-slate-100 text-slate-700 flex items-center justify-center cursor-pointer"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => setOrbitMode((prev) => !prev)}
-              title="เปิดโหมดลากคลิกซ้ายเพื่อหมุนรอบ 360° และเอียงมุมมอง (หรือคลิกขวา/Shift+ลากได้ตลอด)"
-              className={`h-8 px-2.5 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${orbitMode
-                ? "bg-[#0F766E] text-white"
-                : "text-slate-700 hover:bg-slate-100"
-                }`}
-            >
-              <Orbit className="w-3.5 h-3.5" />
-              <span>หมุน 360°</span>
-              <span className="tabular-nums opacity-80 text-[11px]">
-                {bearingDeg}°
-              </span>
-            </button>
-            <button
-              type="button"
-              onClick={() => handleStepRotate(45)}
-              title="หมุนขวา 45° (คีย์ E)"
-              aria-label="หมุนขวา 45 องศา"
-              className="w-8 h-8 rounded-lg hover:bg-slate-100 text-slate-700 flex items-center justify-center cursor-pointer"
-            >
-              <RotateCw className="w-3.5 h-3.5" />
-            </button>
-          </div>
         </div>
       </div>
     </div>

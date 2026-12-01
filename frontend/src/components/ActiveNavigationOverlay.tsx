@@ -1,5 +1,6 @@
 "use client";
 
+import { memo } from "react";
 import {
   ArrowUp,
   CheckCircle2,
@@ -14,13 +15,22 @@ import {
   VolumeX,
   X,
 } from "lucide-react";
+import type { MapNode } from "@/lib/api";
 import type {
   ActiveNavigationProgress,
   NavDirectionKind,
 } from "@/lib/navigation";
+import { useLanguage } from "@/contexts/LanguageContext";
+import {
+  formatDistance,
+  formatMinutes,
+  getBuildingName,
+  translatePlaceName,
+} from "@/lib/hospitalTranslations";
 
 interface ActiveNavigationOverlayProps {
   targetName: string;
+  targetBuilding?: Pick<MapNode, "name" | "id"> | null;
   navProgress: ActiveNavigationProgress;
   isAutoRerouting: boolean;
   followUser: boolean;
@@ -58,8 +68,9 @@ function formatArrivalClock(remainingMinutes: number): string {
   return `${hh}:${mm}`;
 }
 
-export default function ActiveNavigationOverlay({
+function ActiveNavigationOverlay({
   targetName,
+  targetBuilding = null,
   navProgress,
   isAutoRerouting,
   followUser,
@@ -70,6 +81,8 @@ export default function ActiveNavigationOverlay({
   onToggleSimulateWalk,
   onEndNavigation,
 }: ActiveNavigationOverlayProps) {
+  const { lang, t } = useLanguage();
+
   const {
     activeStep,
     nextStep,
@@ -78,6 +91,10 @@ export default function ActiveNavigationOverlay({
     remainingMinutes,
     hasArrived,
   } = navProgress;
+
+  const displayTargetName = targetBuilding
+    ? getBuildingName(targetBuilding, lang)
+    : translatePlaceName(targetName, lang);
 
   const showUpcomingTurn =
     !hasArrived &&
@@ -91,12 +108,16 @@ export default function ActiveNavigationOverlay({
     ? nextStep.direction
     : activeStep.direction;
 
+  const nextTurnDist = Math.max(1, distanceToNextTurnM);
   const bannerHeadline = hasArrived
-    ? "ถึงจุดหมายแล้ว"
-    : `อีก ${Math.max(1, distanceToNextTurnM)} ม.`;
+    ? t("ถึงจุดหมายแล้ว", "You have arrived")
+    : t(
+        `อีก ${formatDistance(nextTurnDist, "th")}`,
+        `In ${formatDistance(nextTurnDist, "en")}`
+      );
 
   const bannerInstruction = hasArrived
-    ? targetName
+    ? displayTargetName
     : showUpcomingTurn && nextStep
     ? nextStep.instruction
     : activeStep.instruction;
@@ -105,9 +126,9 @@ export default function ActiveNavigationOverlay({
 
   return (
     <>
-      {/* 1. Top Turn-by-Turn Banner (Google Maps / Apple Maps Navigation Style) */}
+      {/* 1. Top Turn-by-Turn Banner (Solid surface during WebGL navigation for high GPU FPS) */}
       <div className="fixed top-3 left-3 right-3 z-[540] flex justify-center pointer-events-none">
-        <div className="pointer-events-auto w-full max-w-[460px] rounded-[20px] bg-[#0B5C56]/97 backdrop-blur-xl text-white shadow-[0_10px_32px_rgba(15,23,42,0.28)] border border-white/15 overflow-hidden">
+        <div className="pointer-events-auto w-full max-w-[460px] rounded-[20px] bg-[#0B5C56] text-white shadow-[0_10px_32px_rgba(15,23,42,0.28)] border border-white/15 overflow-hidden">
           <div className="px-4 py-3.5 flex items-center gap-3.5">
             <div className="w-12 h-12 rounded-2xl bg-white/14 flex items-center justify-center shrink-0">
               {hasArrived ? (
@@ -132,13 +153,17 @@ export default function ActiveNavigationOverlay({
           {isAutoRerouting ? (
             <div className="bg-[#084440] px-4 py-2 text-xs font-semibold text-teal-100 flex items-center gap-2 border-t border-white/10">
               <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-300 shrink-0" />
-              <span>กำลังคำนวณเส้นทางใหม่...</span>
+              <span className="truncate">
+                {t("กำลังคำนวณเส้นทางใหม่...", "Recalculating route...")}
+              </span>
             </div>
           ) : (
             !hasArrived &&
             nextStep && (
               <div className="bg-[#084440] px-4 py-2 text-xs font-medium text-teal-100/95 flex items-center gap-2 border-t border-white/10">
-                <span className="text-teal-200/80 shrink-0">ถัดไป</span>
+                <span className="text-teal-200/80 shrink-0 whitespace-nowrap">
+                  {t("ถัดไป", "Next")}
+                </span>
                 <DirectionIcon
                   kind={nextStep.direction}
                   className="w-3.5 h-3.5 text-white shrink-0"
@@ -156,31 +181,40 @@ export default function ActiveNavigationOverlay({
           <button
             type="button"
             onClick={onRecenter}
-            className="h-10 px-4 rounded-full bg-white/95 backdrop-blur-xl border border-black/[0.08] shadow-[0_6px_20px_rgba(15,23,42,0.16)] hover:bg-white text-[#0F766E] text-xs font-bold inline-flex items-center gap-2 cursor-pointer transition-colors"
+            title={t("ปรับกึ่งกลาง", "Recenter")}
+            aria-label={t("ปรับกึ่งกลาง", "Recenter")}
+            className="h-10 px-4 rounded-full bg-white/95 border border-black/[0.08] shadow-[0_6px_20px_rgba(15,23,42,0.16)] hover:bg-white text-[#0F766E] text-xs font-bold inline-flex items-center gap-2 cursor-pointer transition-colors"
           >
-            <LocateFixed className="w-4 h-4" />
-            <span>ปรับกึ่งกลาง</span>
+            <LocateFixed className="w-4 h-4 shrink-0" />
+            <span className="whitespace-nowrap">
+              {t("ปรับกึ่งกลาง", "Recenter")}
+            </span>
           </button>
         </div>
       )}
 
-      {/* 3. Bottom ETA & Controls Bar (Clean Frosted Surface) */}
+      {/* 3. Bottom ETA & Controls Bar (Solid surface to avoid WebGL backdrop-blur GPU overhead) */}
       <div className="fixed bottom-4 left-3 right-3 z-[540] flex justify-center pointer-events-none">
-        <div className="pointer-events-auto w-full max-w-[460px] rounded-[22px] bg-white/96 backdrop-blur-xl border border-black/[0.08] shadow-[0_10px_36px_rgba(15,23,42,0.20)] px-4 py-3 flex items-center justify-between gap-3">
+        <div className="pointer-events-auto w-full max-w-[460px] rounded-[22px] bg-white/95 border border-black/[0.08] shadow-[0_10px_36px_rgba(15,23,42,0.20)] px-4 py-3 flex items-center justify-between gap-3">
           {/* ETA + Distance + Arrival Clock */}
           <div className="min-w-0">
-            <div className="flex items-baseline gap-2">
-              <span className="font-heading text-[22px] font-bold text-[#0F766E] leading-none tabular-nums">
-                {hasArrived ? "ถึงแล้ว" : `${remainingMinutes} นาที`}
-              </span>
-              <span className="text-xs font-semibold text-slate-500 tabular-nums">
+            <div className="flex items-baseline gap-2 min-w-0">
+              <span className="font-heading text-[22px] font-bold text-[#0F766E] leading-none tabular-nums whitespace-nowrap shrink-0">
                 {hasArrived
-                  ? "0 ม."
-                  : `${Math.max(0, Math.round(remainingDistanceM))} ม. · ถึง ${arrivalTimeText}`}
+                  ? t("ถึงแล้ว", "Arrived")
+                  : formatMinutes(remainingMinutes, lang)}
+              </span>
+              <span className="text-xs font-semibold text-slate-500 tabular-nums truncate">
+                {hasArrived
+                  ? formatDistance(0, lang)
+                  : t(
+                      `${formatDistance(remainingDistanceM, "th")} · ถึง ${arrivalTimeText}`,
+                      `${formatDistance(remainingDistanceM, "en")} · ETA ${arrivalTimeText}`
+                    )}
               </span>
             </div>
             <p className="text-xs font-medium text-slate-600 truncate mt-1 max-w-[170px] sm:max-w-[215px]">
-              {targetName}
+              {displayTargetName}
             </p>
           </div>
 
@@ -190,7 +224,14 @@ export default function ActiveNavigationOverlay({
               type="button"
               onClick={onToggleSimulateWalk}
               title={
-                isSimulatingWalk ? "หยุดจำลองการเดิน" : "จำลองเดินตามเส้นทาง"
+                isSimulatingWalk
+                  ? t("หยุดจำลองการเดิน", "Stop walking simulation")
+                  : t("จำลองเดินตามเส้นทาง", "Simulate walking along route")
+              }
+              aria-label={
+                isSimulatingWalk
+                  ? t("หยุดจำลองการเดิน", "Stop walking simulation")
+                  : t("จำลองเดินตามเส้นทาง", "Simulate walking along route")
               }
               className={`h-10 px-3 rounded-full border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
                 isSimulatingWalk
@@ -200,13 +241,17 @@ export default function ActiveNavigationOverlay({
             >
               {isSimulatingWalk ? (
                 <>
-                  <Pause className="w-3.5 h-3.5" />
-                  <span>หยุด</span>
+                  <Pause className="w-3.5 h-3.5 shrink-0" />
+                  <span className="whitespace-nowrap">
+                    {t("หยุด", "Pause")}
+                  </span>
                 </>
               ) : (
                 <>
-                  <Play className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">จำลองเดิน</span>
+                  <Play className="w-3.5 h-3.5 shrink-0" />
+                  <span className="hidden sm:inline whitespace-nowrap">
+                    {t("จำลองเดิน", "Simulate")}
+                  </span>
                 </>
               )}
             </button>
@@ -214,8 +259,16 @@ export default function ActiveNavigationOverlay({
             <button
               type="button"
               onClick={onToggleVoice}
-              title={voiceEnabled ? "ปิดเสียงนำทาง" : "เปิดเสียงนำทาง"}
-              aria-label={voiceEnabled ? "ปิดเสียงนำทาง" : "เปิดเสียงนำทาง"}
+              title={
+                voiceEnabled
+                  ? t("ปิดเสียงนำทาง", "Mute voice guidance")
+                  : t("เปิดเสียงนำทาง", "Enable voice guidance")
+              }
+              aria-label={
+                voiceEnabled
+                  ? t("ปิดเสียงนำทาง", "Mute voice guidance")
+                  : t("เปิดเสียงนำทาง", "Enable voice guidance")
+              }
               className={`w-10 h-10 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
                 voiceEnabled
                   ? "bg-teal-50 text-[#0F766E] hover:bg-teal-100"
@@ -232,10 +285,12 @@ export default function ActiveNavigationOverlay({
             <button
               type="button"
               onClick={onEndNavigation}
+              title={t("สิ้นสุดการนำทาง", "End navigation")}
+              aria-label={t("สิ้นสุดการนำทาง", "End navigation")}
               className="h-10 px-4 rounded-full bg-[#DC2626] hover:bg-red-700 text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-sm transition-colors cursor-pointer"
             >
-              <X className="w-4 h-4" />
-              <span>สิ้นสุด</span>
+              <X className="w-4 h-4 shrink-0" />
+              <span className="whitespace-nowrap">{t("สิ้นสุด", "End")}</span>
             </button>
           </div>
         </div>
@@ -243,3 +298,5 @@ export default function ActiveNavigationOverlay({
     </>
   );
 }
+
+export default memo(ActiveNavigationOverlay);

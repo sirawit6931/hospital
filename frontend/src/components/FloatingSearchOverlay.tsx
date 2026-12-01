@@ -12,6 +12,8 @@ import {
   HeartPulse,
   MapPin,
   Navigation,
+  PanelLeftClose,
+  PanelLeftOpen,
   Pill,
   Search,
   Stethoscope,
@@ -19,16 +21,30 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import type { Category, MapNode } from "@/lib/api";
+import { useLanguage } from "@/contexts/LanguageContext";
 import { classifyBuilding } from "@/lib/hospital";
+import { getBuildingName, translateText } from "@/lib/hospitalTranslations";
 import {
   QUICK_SEARCH_TERMS,
   buildSearchSuggestions,
   type SearchSuggestion,
 } from "@/lib/search";
 
+const QUICK_SEARCH_LABELS_EN: Record<string, string> = {
+  "ตึกร่มเย็น": "Romyen Building",
+  "ตึกร่มธรรม": "Romtham Building",
+  "ฉุกเฉิน ER": "Emergency ER",
+  "หัวใจเพื่อแผ่นดิน": "Heart Center",
+  "รังสีรักษา / MRI": "Radiotherapy / MRI",
+  "ศัลยกรรม คลอดผ่าตัด": "Surgery & Delivery",
+  "วิเคราะห์ วิจัย บำบัด": "Diagnostic & Research",
+  "ล้างไต / เอ็กซ์เรย์": "Dialysis / X-Ray",
+};
+
 export interface QuickPoiChip {
   id: string;
   label: string;
+  labelEn: string;
   icon: LucideIcon;
   iconColor: string;
   action:
@@ -42,6 +58,7 @@ export const QUICK_POI_CHIPS: QuickPoiChip[] = [
   {
     id: "poi-all",
     label: "ตึกทั้งหมด",
+    labelEn: "All Buildings",
     icon: Building2,
     iconColor: "#334155",
     action: { type: "all_buildings" },
@@ -49,6 +66,7 @@ export const QUICK_POI_CHIPS: QuickPoiChip[] = [
   {
     id: "poi-er",
     label: "ฉุกเฉิน ER",
+    labelEn: "Emergency ER",
     icon: HeartPulse,
     iconColor: "#BE123C",
     action: { type: "search", query: "ฉุกเฉิน" },
@@ -56,6 +74,7 @@ export const QUICK_POI_CHIPS: QuickPoiChip[] = [
   {
     id: "poi-opd",
     label: "ผู้ป่วยนอก",
+    labelEn: "Outpatient",
     icon: Stethoscope,
     iconColor: "#0F766E",
     action: { type: "search", query: "ผู้ป่วยนอก" },
@@ -63,6 +82,7 @@ export const QUICK_POI_CHIPS: QuickPoiChip[] = [
   {
     id: "poi-pharmacy",
     label: "รับยา / การเงิน",
+    labelEn: "Pharmacy / Cashier",
     icon: Pill,
     iconColor: "#2563EB",
     action: { type: "search", query: "รับยา" },
@@ -70,6 +90,7 @@ export const QUICK_POI_CHIPS: QuickPoiChip[] = [
   {
     id: "poi-lab",
     label: "ตรวจ / รังสี",
+    labelEn: "Exams / Radiology",
     icon: Activity,
     iconColor: "#047857",
     action: { type: "search", query: "รังสี" },
@@ -77,6 +98,7 @@ export const QUICK_POI_CHIPS: QuickPoiChip[] = [
   {
     id: "poi-maternal",
     label: "เด็ก / สูติฯ",
+    labelEn: "Pediatrics / OB",
     icon: Baby,
     iconColor: "#9F1239",
     action: { type: "search", query: "ร่มเย็น" },
@@ -84,6 +106,7 @@ export const QUICK_POI_CHIPS: QuickPoiChip[] = [
   {
     id: "poi-services",
     label: "จุดบริการ",
+    labelEn: "Service Points",
     icon: Headphones,
     iconColor: "#475569",
     action: { type: "services" },
@@ -149,6 +172,7 @@ export default function FloatingSearchOverlay({
   onBrandClick,
 }: FloatingSearchOverlayProps) {
   const router = useRouter();
+  const { lang, t } = useLanguage();
   const [dropdownOpen, setDropdownOpen] = useState(false);
   const [highlightedIndex, setHighlightedIndex] = useState(-1);
   const [chipsCollapsed, setChipsCollapsed] = useState(false);
@@ -175,7 +199,7 @@ export default function FloatingSearchOverlay({
       window.clearTimeout(timer);
       window.removeEventListener("resize", updateChipsScrollState);
     };
-  }, [chipsCollapsed]);
+  }, [chipsCollapsed, lang]);
 
   const scrollChipsBy = (delta: number) => {
     const el = chipsRailRef.current;
@@ -202,8 +226,8 @@ export default function FloatingSearchOverlay({
   };
 
   const suggestions = useMemo<SearchSuggestion[]>(
-    () => buildSearchSuggestions(allBuildings, value, 6),
-    [allBuildings, value]
+    () => buildSearchSuggestions(allBuildings, value, 6, lang),
+    [allBuildings, value, lang]
   );
 
   useEffect(() => {
@@ -268,14 +292,14 @@ export default function FloatingSearchOverlay({
           <button
             type="button"
             onClick={handleLogoTap}
-            title="โรงพยาบาลสกลนคร"
-            aria-label="โรงพยาบาลสกลนคร"
+            title={t("โรงพยาบาลสกลนคร", "Sakon Nakhon Hospital")}
+            aria-label={t("โรงพยาบาลสกลนคร", "Sakon Nakhon Hospital")}
             className="w-8 h-8 rounded-xl flex items-center justify-center shrink-0 hover:bg-slate-100/80 transition-colors cursor-pointer mr-1 select-none"
           >
             {/* eslint-disable-next-line @next/next/no-img-element */}
             <img
               src="/sakon-hospital-logo.png"
-              alt="รพ.สกลนคร"
+              alt={t("รพ.สกลนคร", "Sakon Nakhon Hospital")}
               className="w-6 h-6 object-contain"
             />
           </button>
@@ -295,12 +319,18 @@ export default function FloatingSearchOverlay({
               setHighlightedIndex(-1);
             }}
             onKeyDown={handleKeyDown}
-            placeholder="ค้นหาตึกหรือแผนก..."
-            aria-label="ค้นหาอาคารหรือแผนกในโรงพยาบาลสกลนคร"
+            placeholder={t(
+              "ค้นหาตึกหรือแผนก...",
+              "Search buildings or departments..."
+            )}
+            aria-label={t(
+              "ค้นหาอาคารหรือแผนกในโรงพยาบาลสกลนคร",
+              "Search buildings or departments at Sakon Nakhon Hospital"
+            )}
             aria-expanded={dropdownOpen}
             aria-autocomplete="list"
             autoComplete="off"
-            className="flex-1 min-w-0 bg-transparent text-[14.5px] font-medium text-[#0F172A] placeholder:text-slate-400 focus:outline-none"
+            className="flex-1 min-w-0 bg-transparent text-[16px] md:text-[14.5px] font-medium text-[#0F172A] placeholder:text-slate-400 focus:outline-none"
           />
 
           {value ? (
@@ -310,7 +340,7 @@ export default function FloatingSearchOverlay({
                 onClear();
                 setHighlightedIndex(-1);
               }}
-              aria-label="ล้างคำค้นหา"
+              aria-label={t("ล้างคำค้นหา", "Clear search")}
               className="w-8 h-8 rounded-full hover:bg-slate-100 text-slate-400 hover:text-slate-700 flex items-center justify-center shrink-0 cursor-pointer"
             >
               <X className="w-4 h-4" />
@@ -319,15 +349,15 @@ export default function FloatingSearchOverlay({
             <span
               title={
                 gpsStatus === "ready"
-                  ? "GPS พร้อมใช้งาน"
+                  ? t("GPS พร้อมใช้งาน", "GPS ready")
                   : gpsStatus === "locating"
-                  ? "กำลังหาพิกัด GPS"
-                  : "ใช้พิกัดเริ่มต้น รพ."
+                  ? t("กำลังหาพิกัด GPS", "Locating GPS")
+                  : t("ใช้พิกัดเริ่มต้น รพ.", "Using hospital default location")
               }
               className="flex items-center gap-1.5 pl-2 pr-2 text-[11px] font-semibold text-slate-500 shrink-0 whitespace-nowrap"
             >
               <span
-                className={`w-2 h-2 rounded-full ${
+                className={`w-2 h-2 rounded-full shrink-0 ${
                   gpsStatus === "ready"
                     ? "bg-emerald-500"
                     : gpsStatus === "locating"
@@ -335,7 +365,9 @@ export default function FloatingSearchOverlay({
                     : "bg-slate-300"
                 }`}
               />
-              <span className="hidden sm:inline">รพ.สกลนคร</span>
+              <span className="hidden sm:inline">
+                {t("รพ.สกลนคร", "Sakon Nakhon Hospital")}
+              </span>
             </span>
           )}
         </form>
@@ -350,31 +382,38 @@ export default function FloatingSearchOverlay({
               <div className="p-3 space-y-2">
                 <div className="flex items-center justify-between px-1">
                   <span className="text-[11px] font-semibold text-slate-400">
-                    ค้นหายอดนิยม
+                    {t("ค้นหายอดนิยม", "Popular searches")}
                   </span>
                   <button
                     type="button"
                     onClick={() => setDropdownOpen(false)}
                     className="text-[11px] font-medium text-slate-400 hover:text-slate-600 cursor-pointer"
                   >
-                    ปิด
+                    {t("ปิด", "Close")}
                   </button>
                 </div>
                 <div className="flex flex-wrap gap-1.5">
-                  {QUICK_SEARCH_TERMS.map((term) => (
-                    <button
-                      key={term}
-                      type="button"
-                      onClick={() => {
-                        onChange(term);
-                        onSubmit(term);
-                        setDropdownOpen(false);
-                      }}
-                      className="h-8 px-3 rounded-full bg-slate-100/90 hover:bg-teal-50 text-xs font-semibold text-slate-700 hover:text-[#0F766E] transition-colors cursor-pointer"
-                    >
-                      {term}
-                    </button>
-                  ))}
+                  {QUICK_SEARCH_TERMS.map((term) => {
+                    const displayTerm =
+                      lang === "en"
+                        ? QUICK_SEARCH_LABELS_EN[term] ||
+                          translateText(term, lang)
+                        : term;
+                    return (
+                      <button
+                        key={term}
+                        type="button"
+                        onClick={() => {
+                          onChange(displayTerm);
+                          onSubmit(displayTerm);
+                          setDropdownOpen(false);
+                        }}
+                        className="h-8 px-3 rounded-full bg-slate-100/90 hover:bg-teal-50 text-xs font-semibold text-slate-700 hover:text-[#0F766E] transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        {displayTerm}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
             ) : suggestions.length > 0 ? (
@@ -382,6 +421,7 @@ export default function FloatingSearchOverlay({
                 {suggestions.map((item, idx) => {
                   const badge = classifyBuilding(item.building, categories);
                   const isHighlighted = idx === highlightedIndex;
+                  const targetName = getBuildingName(item.building, lang);
                   return (
                     <li
                       key={item.id}
@@ -438,8 +478,11 @@ export default function FloatingSearchOverlay({
                           setDropdownOpen(false);
                           setHighlightedIndex(-1);
                         }}
-                        title="นำทาง"
-                        aria-label={`นำทางไป ${item.building.name}`}
+                        title={t("นำทาง", "Navigate")}
+                        aria-label={t(
+                          `นำทางไป ${item.building.name}`,
+                          `Navigate to ${targetName}`
+                        )}
                         className="w-8 h-8 rounded-full bg-teal-50 hover:bg-[#0F766E] text-[#0F766E] hover:text-white flex items-center justify-center shrink-0 transition-colors cursor-pointer"
                       >
                         <Navigation className="w-3.5 h-3.5" />
@@ -450,7 +493,11 @@ export default function FloatingSearchOverlay({
               </ul>
             ) : (
               <div className="px-4 py-5 text-center text-xs text-slate-500">
-                ไม่พบอาคารหรือแผนกที่ตรงกับ &ldquo;{value.trim()}&rdquo;
+                {t(
+                  "ไม่พบอาคารหรือแผนกที่ตรงกับ",
+                  "No buildings or departments matching"
+                )}{" "}
+                &ldquo;{value.trim()}&rdquo;
               </div>
             )}
           </div>
@@ -459,21 +506,27 @@ export default function FloatingSearchOverlay({
 
       {/* 2. Quick POI Chips Rail (Clean flex row: collapse button shrink-0 + isolated scrollable chip rail) */}
       <div className="w-full md:flex-1 min-w-0 flex items-center gap-2 pointer-events-auto md:mr-14">
-        {/* Collapse / Expand Icon Button as separate flex item (never overlaps "ตึกทั้งหมด") */}
+        {/* Collapse / Expand Icon Button as separate flex item (distinct PanelLeft icon, never overlaps "ตึกทั้งหมด") */}
         <button
           type="button"
           onClick={() => setChipsCollapsed((prev) => !prev)}
           aria-label={
-            chipsCollapsed ? "กางแถบเมนูหมวดด่วน" : "ย่อแถบเมนูหมวดด่วน"
+            chipsCollapsed
+              ? t("กางแถบเมนูหมวดด่วน", "Expand quick categories")
+              : t("ย่อแถบเมนูหมวดด่วน", "Collapse quick categories")
           }
-          title={chipsCollapsed ? "กางแถบเมนูหมวดด่วน" : "ย่อแถบเมนูหมวดด่วน"}
+          title={
+            chipsCollapsed
+              ? t("กางแถบเมนูหมวดด่วน", "Expand quick categories")
+              : t("ย่อแถบเมนูหมวดด่วน", "Collapse quick categories")
+          }
           aria-expanded={!chipsCollapsed}
           className="h-9 w-9 rounded-full bg-white/95 hover:bg-white border border-black/[0.08] shadow-[0_2px_8px_rgba(15,23,42,0.10)] text-slate-600 hover:text-[#0F766E] flex items-center justify-center shrink-0 transition-colors cursor-pointer"
         >
           {chipsCollapsed ? (
-            <ChevronRight className="w-4 h-4" />
+            <PanelLeftOpen className="w-4 h-4" />
           ) : (
-            <ChevronLeft className="w-4 h-4" />
+            <PanelLeftClose className="w-4 h-4" />
           )}
         </button>
 
@@ -483,7 +536,7 @@ export default function FloatingSearchOverlay({
               <button
                 type="button"
                 onClick={() => scrollChipsBy(-220)}
-                aria-label="เลื่อนแท็บไปทางซ้าย"
+                aria-label={t("เลื่อนแท็บไปทางซ้าย", "Scroll categories left")}
                 className="hidden md:flex shrink-0 mr-1.5 w-8 h-8 rounded-full bg-white/95 hover:bg-white border border-black/[0.08] shadow-[0_2px_8px_rgba(15,23,42,0.14)] text-slate-700 hover:text-[#0F766E] items-center justify-center cursor-pointer transition-colors"
               >
                 <ChevronLeft className="w-4 h-4" />
@@ -500,7 +553,27 @@ export default function FloatingSearchOverlay({
                   el.scrollLeft += e.deltaY;
                 }
               }}
-              className="flex-1 min-w-0 flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5 pr-4 md:pr-1 scroll-smooth"
+              style={
+                canScrollLeft || canScrollRight
+                  ? {
+                      maskImage: `linear-gradient(to right, ${
+                        canScrollLeft ? "transparent 0px, black 18px" : "black 0px"
+                      }, ${
+                        canScrollRight
+                          ? "black calc(100% - 18px), transparent 100%"
+                          : "black 100%"
+                      })`,
+                      WebkitMaskImage: `linear-gradient(to right, ${
+                        canScrollLeft ? "transparent 0px, black 18px" : "black 0px"
+                      }, ${
+                        canScrollRight
+                          ? "black calc(100% - 18px), transparent 100%"
+                          : "black 100%"
+                      })`,
+                    }
+                  : undefined
+              }
+              className="flex-1 min-w-0 flex items-center gap-2 overflow-x-auto no-scrollbar px-1 pb-0.5 pr-4 md:pr-2 scroll-smooth"
             >
               {QUICK_POI_CHIPS.map((chip) => {
                 const Icon = chip.icon;
@@ -523,7 +596,7 @@ export default function FloatingSearchOverlay({
                       className="w-3.5 h-3.5 shrink-0"
                       style={{ color: isActive ? "#FFFFFF" : chip.iconColor }}
                     />
-                    <span>{chip.label}</span>
+                    <span>{t(chip.label, chip.labelEn)}</span>
                   </button>
                 );
               })}
@@ -533,7 +606,7 @@ export default function FloatingSearchOverlay({
               <button
                 type="button"
                 onClick={() => scrollChipsBy(220)}
-                aria-label="เลื่อนแท็บไปทางขวา"
+                aria-label={t("เลื่อนแท็บไปทางขวา", "Scroll categories right")}
                 className="hidden md:flex shrink-0 ml-1.5 w-8 h-8 rounded-full bg-white/95 hover:bg-white border border-black/[0.08] shadow-[0_2px_8px_rgba(15,23,42,0.14)] text-slate-700 hover:text-[#0F766E] items-center justify-center cursor-pointer transition-colors"
               >
                 <ChevronRight className="w-4 h-4" />

@@ -45,6 +45,7 @@ const CAMPUS_MASK_COLOR = "#E8EEF3";
 let cachedAdminCampusDataset: SakonHospital3DDataset | null = null;
 
 export type AdminEditorMode =
+  | "select"
   | "add_node"
   | "draw_path"
   | "connect_edge"

@@ -762,7 +762,7 @@ export default function PublicNavigationMap({
           </button>
 
           {controlsOpen && (
-            <div className="absolute top-0 right-12 w-64 rounded-2xl bg-white/96 backdrop-blur-xl border border-black/[0.08] shadow-[0_12px_32px_rgba(15,23,42,0.16)] p-3 space-y-3">
+            <div className="absolute top-0 md:top-[56px] right-12 z-20 w-64 rounded-2xl bg-white/96 backdrop-blur-xl border border-black/[0.08] shadow-[0_12px_32px_rgba(15,23,42,0.16)] p-3 space-y-3">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-bold text-[#0F172A]">
                   รูปแบบแผนที่

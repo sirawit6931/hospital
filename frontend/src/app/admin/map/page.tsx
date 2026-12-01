@@ -30,6 +30,7 @@ import {
   MapPin,
   Maximize2,
   Minimize2,
+  MousePointer2,
   PenTool,
   Pencil,
   Pentagon,
@@ -77,7 +78,9 @@ import {
   type CustomMapElementKind,
   type Map3DOverridesPayload,
   type MapViewMode,
+  type WalkwayLineOverride,
 } from "@/lib/hospital3d";
+import { calculateDistanceMeters } from "@/lib/hospital";
 
 const ELEMENT_PALETTE: {
   kind: CustomMapElementKind;
@@ -181,7 +184,7 @@ export default function AdminMapPage() {
     el.scrollBy({ left: delta, behavior: "smooth" });
   };
 
-  const [mode, setMode] = useState<AdminEditorMode>("add_node");
+  const [mode, setMode] = useState<AdminEditorMode>("select");
   const [showSurveys, setShowSurveys] = useState(false);
 
   const [nodes, setNodes] = useState<MapNode[]>([]);
@@ -213,6 +216,7 @@ export default function AdminMapPage() {
   const [sidebarHidden, setSidebarHidden] = useState(false);
   const [modeInfoOpen, setModeInfoOpen] = useState(false);
   const [panel3DCollapsed, setPanel3DCollapsed] = useState(false);
+  const [panel3DForcedOpen, setPanel3DForcedOpen] = useState(false);
 
   // Per-track Survey visibility, Merge Tracks, and Split Track state
   const [visibleSurveyIds, setVisibleSurveyIds] = useState<number[]>([]);
@@ -294,6 +298,12 @@ export default function AdminMapPage() {
   const [nudgeStepM, setNudgeStepM] = useState<number>(0.5);
   const [showSatelliteUnderlay, setShowSatelliteUnderlay] = useState(false);
   const [buildingOpacity, setBuildingOpacity] = useState<number>(0.92);
+  const [selectedWalkway, setSelectedWalkway] =
+    useState<WalkwayLineOverride | null>(null);
+  const [isDrawingWalkway, setIsDrawingWalkway] = useState(false);
+  const [draftWalkwayPoints, setDraftWalkwayPoints] = useState<
+    [number, number][]
+  >([]);
   const [mapViewportCenter, setMapViewportCenter] = useState<[number, number]>([
     17.1633, 104.1581,
   ]);
@@ -351,6 +361,9 @@ export default function AdminMapPage() {
         });
         setSelected3D(null);
         setSelectedElementId(null);
+        setSelectedWalkway(null);
+        setIsDrawingWalkway(false);
+        setDraftWalkwayPoints([]);
         setEditVertices3D(false);
         setPlacingElementKind(null);
         setSelectedSourceNodeId(null);
@@ -361,6 +374,9 @@ export default function AdminMapPage() {
             custom_parts: overridesRes.data.custom_parts || [],
             custom_elements: overridesRes.data.custom_elements || [],
             hidden_element_ids: overridesRes.data.hidden_element_ids || [],
+            walkway_lines: overridesRes.data.walkway_lines || [],
+            hidden_walkway_line_ids:
+              overridesRes.data.hidden_walkway_line_ids || [],
           });
           setHasUnsaved3D(false);
         }
@@ -784,9 +800,13 @@ export default function AdminMapPage() {
       setMapViewMode("3d");
       setShowSurveys(false);
       setPanel3DCollapsed(false);
+      setPanel3DForcedOpen(true);
     } else {
       setClickToMove3D(false);
       setClickToPlace3D(false);
+      if (nextMode !== "select") {
+        setPanel3DForcedOpen(false);
+      }
     }
   };
 
@@ -1439,7 +1459,7 @@ export default function AdminMapPage() {
       ]);
       return;
     }
-    if (mode === "customize_3d") {
+    if (mode === "customize_3d" || mode === "select") {
       if (placingElementKind) {
         const kind = placingElementKind;
         setPlacingElementKind(null);
@@ -1462,8 +1482,9 @@ export default function AdminMapPage() {
         );
         setClickToMove3D(false);
         showToast("success", "ย้ายตำแหน่งโมเดล 3D ไปยังจุดที่คลิกแล้ว");
+        return;
       }
-      return;
+      if (mode === "customize_3d") return;
     }
     if (mode !== "add_node") return;
     setNodeModal({
@@ -1477,6 +1498,125 @@ export default function AdminMapPage() {
       lng: Number(lng.toFixed(7)),
     });
   };
+
+  // Drag & Drop existing MapNode on 3D map -> live edge distance recalc + PostGIS DB save + Undo support
+  const handleDragNodeEnd = useCallback(
+    async (node: MapNode, newLat: number, newLng: number) => {
+      if (
+        Math.abs(node.lat - newLat) < 1e-6 &&
+        Math.abs(node.lng - newLng) < 1e-6
+      ) {
+        return;
+      }
+      const movedNode: MapNode = { ...node, lat: newLat, lng: newLng };
+      // 1. Optimistic local state update for node & connected edge distances
+      setNodes((prev) => {
+        const nextNodes = prev.map((n) => (n.id === node.id ? movedNode : n));
+        const byId = new Map(nextNodes.map((n) => [n.id, n]));
+        setEdges((prevEdges) =>
+          prevEdges.map((e) => {
+            if (e.from_node !== node.id && e.to_node !== node.id) return e;
+            const a = byId.get(e.from_node);
+            const b = byId.get(e.to_node);
+            if (!a || !b) return e;
+            return {
+              ...e,
+              distance_m: Number(
+                calculateDistanceMeters(a.lat, a.lng, b.lat, b.lng).toFixed(2)
+              ),
+            };
+          })
+        );
+        return nextNodes;
+      });
+      pushMapUndo({ kind: "update_node", before: node });
+
+      try {
+        await api.put(`/api/admin/nodes/${node.id}`, {
+          name: node.name || "",
+          is_building: node.is_building,
+          keywords: node.keywords || "",
+          indoor_guide: node.indoor_guide || "",
+          image_url: node.image_url || "",
+          lat: newLat,
+          lng: newLng,
+        });
+        showToast(
+          "success",
+          `ย้ายจุด #${node.id} เรียบร้อย (คำนวณระยะเส้นเชื่อมใหม่แล้ว)`
+        );
+      } catch (err) {
+        // Revert optimistic move on API failure
+        setNodes((prev) => prev.map((n) => (n.id === node.id ? node : n)));
+        showToast("error", extractApiError(err, "บันทึกตำแหน่งหมุดใหม่ไม่สำเร็จ"));
+      }
+    },
+    [pushMapUndo, showToast]
+  );
+
+  // Editable Orange Walkway (Covered Corridor) Handlers
+  const upsertWalkwayLine = useCallback(
+    (nextWl: WalkwayLineOverride, recordUndo = false) => {
+      if (recordUndo) pushUndoSnapshot();
+      setSelectedWalkway(nextWl);
+      setOverrides3D((curr) => {
+        const list = curr.walkway_lines || [];
+        const exists = list.some((w) => w.id === nextWl.id);
+        return {
+          ...curr,
+          walkway_lines: exists
+            ? list.map((w) => (w.id === nextWl.id ? nextWl : w))
+            : [...list, nextWl],
+          hidden_walkway_line_ids: (curr.hidden_walkway_line_ids || []).filter(
+            (id) => id !== nextWl.id
+          ),
+        };
+      });
+      setHasUnsaved3D(true);
+    },
+    [pushUndoSnapshot]
+  );
+
+  const handleDeleteSelectedWalkway = useCallback(async () => {
+    if (!selectedWalkway) return;
+    const ok = await confirm({
+      variant: "danger",
+      title: "ยืนยันการลบเส้นทางเดินสีส้ม",
+      description: `ต้องการลบ "${selectedWalkway.name || "ทางเชื่อมมีหลังคา"}" ออกจากแผนที่ 3D ใช่หรือไม่?`,
+      confirmLabel: "ลบเส้นนี้",
+      cancelLabel: "ยกเลิก",
+    });
+    if (!ok) return;
+    pushUndoSnapshot();
+    const targetId = selectedWalkway.id;
+    setOverrides3D((curr) => ({
+      ...curr,
+      walkway_lines: (curr.walkway_lines || []).filter((w) => w.id !== targetId),
+      hidden_walkway_line_ids: Array.from(
+        new Set([...(curr.hidden_walkway_line_ids || []), targetId])
+      ),
+    }));
+    setSelectedWalkway(null);
+    setHasUnsaved3D(true);
+    showToast("success", "ลบเส้นสีส้มแล้ว (กดบันทึกเพื่อยืนยันลงเซิร์ฟเวอร์)");
+  }, [selectedWalkway, confirm, pushUndoSnapshot, showToast]);
+
+  const handleSaveDraftWalkway = useCallback(() => {
+    if (draftWalkwayPoints.length < 2) {
+      showToast("error", "กรุณาคลิกวางอย่างน้อย 2 จุดเพื่อสร้างเส้นส้ม");
+      return;
+    }
+    const newWl: WalkwayLineOverride = {
+      id: `cw-custom-${Date.now()}`,
+      name: "ทางเชื่อมมีหลังคาใหม่",
+      width_m: 4.5,
+      coordinates: draftWalkwayPoints,
+    };
+    upsertWalkwayLine(newWl, true);
+    setIsDrawingWalkway(false);
+    setDraftWalkwayPoints([]);
+    showToast("success", "สร้างเส้นส้มใหม่แล้ว — ปรับแต่งหรือกดบันทึกเส้นส้มได้เลย");
+  }, [draftWalkwayPoints, upsertWalkwayLine, showToast]);
 
   // Click existing node -> behavior depends on active mode
   const handleNodeClick = async (node: MapNode) => {
@@ -1496,7 +1636,7 @@ export default function AdminMapPage() {
       });
       return;
     }
-    if (mode === "add_node") {
+    if (mode === "select" || mode === "add_node") {
       setNodeModal({
         id: node.id,
         name: node.name || "",
@@ -1556,7 +1696,7 @@ export default function AdminMapPage() {
 
   // Click existing edge -> open edit modal or delete
   const handleEdgeClick = async (edge: MapEdge) => {
-    if (mode === "toggle_edge") {
+    if (mode === "select" || mode === "toggle_edge") {
       setEdgeModal({
         id: edge.id,
         from_node: edge.from_node,
@@ -1741,6 +1881,128 @@ export default function AdminMapPage() {
     };
   }, [authChecked, activeVersionId, mode, showSurveys, updateTopBarScrollState]);
 
+  // Promote a clicked base campus element (tree, parking, water, lawn, label) into editable custom_elements
+  const handleSelectBaseElement = useCallback(
+    (baseEl: CustomMapElement) => {
+      pushUndoSnapshot();
+      const newId = `el-${baseEl.kind}-${Date.now()}`;
+      const promoted: CustomMapElement = {
+        ...baseEl,
+        id: newId,
+      };
+      setOverrides3D((curr) => ({
+        ...curr,
+        custom_elements: [...(curr.custom_elements || []), promoted],
+        hidden_element_ids: Array.from(
+          new Set([...(curr.hidden_element_ids || []), baseEl.id])
+        ),
+      }));
+      setSelected3D(null);
+      setSelectedWalkway(null);
+      setEditVertices3D(false);
+      setSelectedElementId(newId);
+      setPanel3DCollapsed(false);
+      setHasUnsaved3D(true);
+    },
+    [pushUndoSnapshot]
+  );
+
+  const handleDeselectAll = useCallback(() => {
+    setSelected3D(null);
+    setSelectedElementId(null);
+    setSelectedWalkway(null);
+    setEditVertices3D(false);
+    setSelectedSourceNodeId(null);
+  }, []);
+
+  // Global keyboard shortcuts: V = Select Tool, Esc = Deselect / Return to Select, Delete/Backspace = Delete selected
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        target?.isContentEditable
+      ) {
+        return;
+      }
+
+      if ((e.key === "v" || e.key === "V") && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        setIsDrawingWalkway(false);
+        setDraftWalkwayPoints([]);
+        setClickToPlace3D(false);
+        setClickToMove3D(false);
+        setPlacingElementKind(null);
+        handleModeChange("select");
+        return;
+      }
+
+      if (e.key === "Escape") {
+        if (
+          selected3D ||
+          selectedElementId ||
+          selectedWalkway ||
+          selectedSourceNodeId !== null ||
+          nodeModal ||
+          edgeModal
+        ) {
+          e.preventDefault();
+          handleDeselectAll();
+          setNodeModal(null);
+          setEdgeModal(null);
+          return;
+        }
+        if (isDrawingWalkway || clickToPlace3D || placingElementKind || mode !== "select") {
+          e.preventDefault();
+          setIsDrawingWalkway(false);
+          setDraftWalkwayPoints([]);
+          setClickToPlace3D(false);
+          setClickToMove3D(false);
+          setPlacingElementKind(null);
+          handleModeChange("select");
+        }
+        return;
+      }
+
+      if (e.key === "Delete" || e.key === "Backspace") {
+        if (nodeModal || edgeModal) return;
+        if (selected3D) {
+          e.preventDefault();
+          handleDeleteSelected3D();
+        } else if (selectedElement) {
+          e.preventDefault();
+          handleDeleteSelectedElement();
+        } else if (selectedWalkway) {
+          e.preventDefault();
+          handleDeleteSelectedWalkway();
+        }
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    mode,
+    selected3D,
+    selectedElement,
+    selectedElementId,
+    selectedWalkway,
+    selectedSourceNodeId,
+    nodeModal,
+    edgeModal,
+    isDrawingWalkway,
+    clickToPlace3D,
+    placingElementKind,
+    handleModeChange,
+    handleDeselectAll,
+    handleDeleteSelected3D,
+    handleDeleteSelectedElement,
+    handleDeleteSelectedWalkway,
+  ]);
+
   if (!authChecked) {
     return (
       <div className="flex-1 min-h-0 h-full bg-[#F8FAFC] flex items-center justify-center">
@@ -1755,6 +2017,8 @@ export default function AdminMapPage() {
     versions.find((v) => v.id === activeVersionId) ?? versions[0] ?? null;
 
   const modeHint: Record<AdminEditorMode, string> = {
+    select:
+      "คลิกเลือกเพื่อแก้ไขได้ทุกวัตถุ (หมุด, เส้นเชื่อม, เส้นส้ม, อาคาร 3D, ต้นไม้, ลานจอดรถ, บ่อน้ำ) · ลากหมุดเพื่อย้าย · กด Delete เพื่อลบ · กด Esc เพื่อยกเลิก",
     add_node:
       "คลิกพื้นที่ว่างบนแผนที่เพื่อเพิ่มตึก/จุดแยกใหม่ หรือคลิกจุดเดิมเพื่อแก้ไขข้อมูล",
     connect_edge: selectedSourceNodeId
@@ -1773,6 +2037,7 @@ export default function AdminMapPage() {
   };
 
   const modeLabel: Record<AdminEditorMode, string> = {
+    select: "เลือก / แก้ไข",
     add_node: "เพิ่ม/แก้ไขจุด",
     draw_path: "วาดเส้นอิสระ",
     connect_edge: "เชื่อมเส้นทาง",
@@ -1826,15 +2091,46 @@ export default function AdminMapPage() {
             buildingOpacity={buildingOpacity}
             onSelectBuilding3D={(b) => {
               setSelectedElementId(null);
+              setSelectedWalkway(null);
               setEditVertices3D(false);
+              setPanel3DCollapsed(false);
               handleSelectBuilding3D(b);
             }}
+            onSelectElement={(elId) => {
+              setSelected3D(null);
+              setSelectedWalkway(null);
+              setEditVertices3D(false);
+              setSelectedElementId(elId);
+              setPanel3DCollapsed(false);
+            }}
+            onSelectBaseElement={handleSelectBaseElement}
+            onDeselectAll={handleDeselectAll}
             onBeginTransform3D={pushUndoSnapshot}
             onLiveTransform3D={(patch) => updateSelected3DField(patch)}
             onMapCenterChange={(lat, lng) => setMapViewportCenter([lat, lng])}
             onMapClick={handleMapClick}
             onNodeClick={handleNodeClick}
+            onDragNodeEnd={handleDragNodeEnd}
             onEdgeClick={handleEdgeClick}
+            selectedWalkway={selectedWalkway}
+            onSelectWalkway={(wl) => {
+              setSelected3D(null);
+              setSelectedElementId(null);
+              setEditVertices3D(false);
+              setSelectedWalkway(wl);
+            }}
+            onLiveWalkwayCoordsChange={(coords) => {
+              if (!selectedWalkway) return;
+              upsertWalkwayLine({ ...selectedWalkway, coordinates: coords });
+            }}
+            isDrawingWalkway={isDrawingWalkway}
+            draftWalkwayPoints={draftWalkwayPoints}
+            onWalkwayDrawClick={(lat, lng) => {
+              setDraftWalkwayPoints((prev) => [
+                ...prev,
+                [Number(lng.toFixed(6)), Number(lat.toFixed(6))],
+              ]);
+            }}
             splitTrackId={splitTrackId}
             onSplitTrackClick={handleSplitSurveyTrack}
             onRefresh={loadAllMapData}
@@ -1983,8 +2279,29 @@ export default function AdminMapPage() {
 
           <div className="h-5 w-px bg-slate-200 shrink-0" />
 
-          {/* Center: Compact 6-Mode Icon Strip + [ ! ] Info Popover */}
+          {/* Center: Universal Select Tool (first!) + Editing Mode Icon Strip */}
           <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setIsDrawingWalkway(false);
+                setDraftWalkwayPoints([]);
+                handleModeChange("select");
+              }}
+              title="เลือก / แก้ไขวัตถุทั้งหมด (V)"
+              aria-label="เลือก / แก้ไขวัตถุทั้งหมด (V)"
+              className={`h-9 px-2.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                mode === "select" && !isDrawingWalkway
+                  ? "bg-[#0F766E] text-white shadow-xs"
+                  : "text-slate-600 hover:bg-slate-100"
+              }`}
+            >
+              <MousePointer2 className="w-4 h-4 shrink-0" />
+              {mode === "select" && !isDrawingWalkway && (
+                <span className="hidden xl:inline">{modeLabel.select}</span>
+              )}
+            </button>
+
             <button
               type="button"
               onClick={() => handleModeChange("add_node")}
@@ -2083,6 +2400,25 @@ export default function AdminMapPage() {
                   Survey ({surveys.length})
                 </span>
               )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedWalkway(null);
+                setDraftWalkwayPoints([]);
+                setIsDrawingWalkway((prev) => !prev);
+              }}
+              title="วาดเส้นทางเดินสีส้มใหม่ (ทางเชื่อมมีหลังคา)"
+              aria-label="วาดเส้นส้มใหม่"
+              className={`h-9 px-2.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                isDrawingWalkway
+                  ? "bg-orange-600 text-white shadow-xs"
+                  : "text-orange-700 hover:bg-orange-50"
+              }`}
+            >
+              <Umbrella className="w-4 h-4 shrink-0" />
+              <span className="hidden xl:inline">วาดเส้นส้ม</span>
             </button>
 
             <button
@@ -2232,7 +2568,8 @@ export default function AdminMapPage() {
         )}
 
         {/* Placement Mode Active Banner */}
-        {mode === "customize_3d" && (clickToPlace3D || placingElementKind) && (
+        {(mode === "customize_3d" || mode === "select") &&
+          (clickToPlace3D || placingElementKind) && (
           <div className="pointer-events-auto self-center bg-sky-600 text-white shadow-lg rounded-xl px-3.5 py-2 flex items-center gap-2.5 text-xs font-bold">
             <Box className="w-4 h-4 shrink-0" />
             <span>
@@ -2403,20 +2740,35 @@ export default function AdminMapPage() {
         )}
       </div>
 
-      {/* Re-open button when Mode 6 (3D Studio) panel is collapsed */}
-      {mode === "customize_3d" && panel3DCollapsed && (
-        <button
-          type="button"
-          onClick={() => setPanel3DCollapsed(false)}
-          className="absolute bottom-4 right-3 z-[430] h-10 px-3.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold shadow-lg inline-flex items-center gap-2 cursor-pointer"
-        >
-          <SlidersHorizontal className="w-4 h-4" />
-          <span>เปิดแผง 3D Studio{hasUnsaved3D ? " *" : ""}</span>
-        </button>
-      )}
+      {/* Re-open button when 3D Studio panel is closed (available in both Select and 3D Studio modes) */}
+      {mapViewMode === "3d" &&
+        (mode === "select" || mode === "customize_3d") &&
+        !(
+          (mode === "customize_3d" ||
+            panel3DForcedOpen ||
+            selected3D !== null ||
+            selectedElement !== null) &&
+          !panel3DCollapsed
+        ) && (
+          <button
+            type="button"
+            onClick={() => {
+              setPanel3DCollapsed(false);
+              setPanel3DForcedOpen(true);
+            }}
+            className="absolute bottom-4 right-3 z-[430] h-10 px-3.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold shadow-lg inline-flex items-center gap-2 cursor-pointer"
+          >
+            <SlidersHorizontal className="w-4 h-4" />
+            <span>เปิดแผง 3D Studio{hasUnsaved3D ? " *" : ""}</span>
+          </button>
+        )}
 
-      {/* Floating Collapsible 3D Building Customizer Panel (Mode 6) */}
-      {mode === "customize_3d" && !panel3DCollapsed && (
+      {/* Floating Collapsible 3D Building / Element Inspector Panel (shown in 3D Studio OR when opened/inspecting in Select mode) */}
+      {(mode === "customize_3d" ||
+        panel3DForcedOpen ||
+        selected3D !== null ||
+        selectedElement !== null) &&
+        !panel3DCollapsed && (
         <aside className="absolute top-[70px] right-14 sm:right-14 bottom-3 z-[430] w-80 sm:w-96 max-w-[calc(100vw-24px)] rounded-2xl bg-white/97 backdrop-blur-md border border-slate-200 shadow-2xl flex flex-col overflow-hidden">
           <div className="px-3.5 py-2.5 border-b border-slate-200 flex items-center justify-between gap-2 bg-slate-50/90">
             <div className="flex items-center gap-2 min-w-0">
@@ -2451,7 +2803,10 @@ export default function AdminMapPage() {
               </button>
               <button
                 type="button"
-                onClick={() => setPanel3DCollapsed(true)}
+                onClick={() => {
+                  setPanel3DCollapsed(true);
+                  setPanel3DForcedOpen(false);
+                }}
                 title="พับแผง 3D Studio"
                 aria-label="พับแผง 3D Studio"
                 className="w-8 h-8 rounded-lg hover:bg-slate-200/70 text-slate-500 flex items-center justify-center cursor-pointer"
@@ -3172,6 +3527,151 @@ export default function AdminMapPage() {
             ) : null}
           </div>
         </aside>
+      )}
+
+      {/* Floating Draw New Orange Walkway Bar */}
+      {isDrawingWalkway && (
+        <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-[460] rounded-2xl bg-white/98 backdrop-blur-md border border-orange-300 shadow-2xl px-4 py-2.5 flex items-center gap-2.5 flex-wrap max-w-[94vw]">
+          <div className="flex items-center gap-2 text-xs font-bold text-orange-800">
+            <Umbrella className="w-4 h-4 text-orange-600 shrink-0" />
+            <span>
+              กำลังวาดเส้นส้ม ({draftWalkwayPoints.length} จุด) — คลิกบนแผนที่เพื่อวางแนว
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setDraftWalkwayPoints((prev) => prev.slice(0, -1))}
+              disabled={draftWalkwayPoints.length === 0}
+              className="h-8 px-2.5 rounded-xl border border-slate-200 hover:bg-slate-100 disabled:opacity-40 text-xs font-semibold text-slate-700 cursor-pointer"
+            >
+              ย้อนจุด
+            </button>
+            <button
+              type="button"
+              onClick={handleSaveDraftWalkway}
+              disabled={draftWalkwayPoints.length < 2}
+              className="h-8 px-3 rounded-xl bg-orange-600 hover:bg-orange-700 disabled:opacity-40 text-white text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
+            >
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              <span>สร้างเส้นส้ม</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setIsDrawingWalkway(false);
+                setDraftWalkwayPoints([]);
+              }}
+              className="h-8 px-2.5 rounded-xl border border-slate-200 hover:bg-slate-100 text-xs font-semibold text-slate-600 cursor-pointer"
+            >
+              ยกเลิก
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Compact Floating Inspector for Selected Orange Walkway */}
+      {selectedWalkway && !isDrawingWalkway && (
+        <div className="absolute bottom-4 left-4 z-[460] w-80 max-w-[calc(100vw-24px)] rounded-2xl bg-white/98 backdrop-blur-md border border-orange-200 shadow-2xl p-3.5 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <div className="w-7 h-7 rounded-lg bg-orange-100 text-orange-700 flex items-center justify-center shrink-0">
+                <Umbrella className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="font-heading text-xs font-bold text-[#0F172A] truncate">
+                  แก้ไขเส้นทางเดินสีส้ม
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  {selectedWalkway.coordinates.length} จุดควบคุม · ลากจุดเพื่อดัดเส้น
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSelectedWalkway(null)}
+              aria-label="ปิดหน้าต่างแก้ไขเส้นส้ม"
+              className="w-7 h-7 rounded-lg hover:bg-slate-100 text-slate-500 flex items-center justify-center shrink-0 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="space-y-1">
+            <label className="text-[11px] font-bold text-slate-600">
+              ชื่อ / ป้ายกำกับเส้นทาง
+            </label>
+            <input
+              type="text"
+              value={selectedWalkway.name}
+              onChange={(e) =>
+                upsertWalkwayLine({ ...selectedWalkway, name: e.target.value })
+              }
+              placeholder="เช่น ทางเชื่อมอาคารมีหลังคา"
+              className="w-full h-9 px-2.5 rounded-xl bg-slate-50 border border-slate-200 text-xs font-semibold text-[#0F172A] focus:outline-none focus:border-orange-500"
+            />
+          </div>
+
+          <div className="space-y-1">
+            <div className="flex items-center justify-between text-[11px] font-bold text-slate-600">
+              <span>ความหนาเส้นส้ม</span>
+              <span className="font-mono text-orange-700">
+                {(selectedWalkway.width_m ?? 4.5).toFixed(1)} px
+              </span>
+            </div>
+            <input
+              type="range"
+              min={2}
+              max={10}
+              step={0.5}
+              value={selectedWalkway.width_m ?? 4.5}
+              onChange={(e) =>
+                upsertWalkwayLine({
+                  ...selectedWalkway,
+                  width_m: Number(e.target.value),
+                })
+              }
+              className="w-full accent-orange-600 cursor-pointer"
+            />
+          </div>
+
+          <p className="text-[11px] text-slate-500 leading-relaxed bg-orange-50/70 border border-orange-100 rounded-xl px-2.5 py-1.5">
+            ลากจุดสีส้มเพื่อย้าย · คลิกปุ่ม <strong>+</strong> กึ่งกลางเส้นเพื่อเพิ่มมุม · คลิกขวาที่จุดเพื่อลบมุม
+          </p>
+
+          <div className="flex items-center justify-between gap-2 pt-1">
+            <button
+              type="button"
+              onClick={handleDeleteSelectedWalkway}
+              className="h-9 px-2.5 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-xs font-bold text-[#BE123C] inline-flex items-center gap-1 cursor-pointer"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>ลบเส้นนี้</span>
+            </button>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setSelectedWalkway(null)}
+                className="h-9 px-2.5 rounded-xl border border-slate-200 hover:bg-slate-100 text-xs font-semibold text-slate-600 cursor-pointer"
+              >
+                ยกเลิก
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSave3DOverrides()}
+                disabled={isSaving3D}
+                className="h-9 px-3 rounded-xl bg-orange-600 hover:bg-orange-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-xs cursor-pointer"
+              >
+                {isSaving3D ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Save className="w-3.5 h-3.5" />
+                )}
+                <span>บันทึกเส้นส้ม</span>
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Floating Collapsible Survey Tracks Panel when Mode 5 is active */}

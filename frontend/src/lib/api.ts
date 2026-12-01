@@ -4,6 +4,7 @@ export interface Department {
   id: number;
   node_id: number;
   name: string;
+  name_en?: string;
   floor: string;
   operating_hours: string;
   phone: string;
@@ -14,6 +15,7 @@ export interface Department {
 export interface Category {
   id: number;
   name: string;
+  name_en?: string;
   slug: string;
   color_hex: string;
   badge_bg: string;
@@ -27,7 +29,9 @@ export interface ServicePoint {
   node_id: number | null;
   type: string;
   name: string;
+  name_en?: string;
   description: string;
+  description_en?: string;
   phone: string;
   is_active: boolean;
   created_at?: string;
@@ -36,7 +40,9 @@ export interface ServicePoint {
 export interface Announcement {
   id: number;
   title: string;
+  title_en?: string;
   message: string;
+  message_en?: string;
   level: string;
   is_active: boolean;
   expires_at: string | null;
@@ -59,6 +65,9 @@ export interface MapNode {
   id: number;
   version_id?: number;
   name: string;
+  /** Optional English name provided by the API (preferred over the local dictionary) */
+  name_en?: string;
+  keywords_en?: string;
   is_building: boolean;
   building_code?: string;
   badge_label?: string;

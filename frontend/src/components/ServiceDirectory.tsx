@@ -17,6 +17,12 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import type { MapNode, ServicePoint } from "@/lib/api";
+import { useLanguage } from "@/contexts/LanguageContext";
+import {
+  getBuildingName,
+  getServicePointText,
+  translateText,
+} from "@/lib/hospitalTranslations";
 
 interface ServiceDirectoryProps {
   servicePoints: ServicePoint[];
@@ -29,6 +35,7 @@ interface ServiceDirectoryProps {
 
 interface ServiceTypeMeta {
   label: string;
+  labelEn: string;
   order: number;
   icon: LucideIcon;
   iconBg: string;
@@ -40,6 +47,7 @@ interface ServiceTypeMeta {
 const SERVICE_TYPE_META: Record<string, ServiceTypeMeta> = {
   emergency: {
     label: "เหตุฉุกเฉินและสายด่วน",
+    labelEn: "Emergencies & Hotlines",
     order: 1,
     icon: ShieldAlert,
     iconBg: "bg-[#FFE4E6]",
@@ -49,6 +57,7 @@ const SERVICE_TYPE_META: Record<string, ServiceTypeMeta> = {
   },
   info: {
     label: "ประชาสัมพันธ์และสอบถามข้อมูล",
+    labelEn: "Information & Inquiries",
     order: 2,
     icon: Headphones,
     iconBg: "bg-teal-50",
@@ -58,6 +67,7 @@ const SERVICE_TYPE_META: Record<string, ServiceTypeMeta> = {
   },
   opd: {
     label: "จุดคัดกรองและผู้ป่วยนอก (OPD)",
+    labelEn: "Triage & Outpatient (OPD)",
     order: 3,
     icon: Hospital,
     iconBg: "bg-[#DBEAFE]",
@@ -67,6 +77,7 @@ const SERVICE_TYPE_META: Record<string, ServiceTypeMeta> = {
   },
   wheelchair: {
     label: "บริการรถเข็นและผู้สูงอายุ",
+    labelEn: "Wheelchair & Elderly Assistance",
     order: 4,
     icon: Accessibility,
     iconBg: "bg-[#CCFBF1]",
@@ -76,6 +87,7 @@ const SERVICE_TYPE_META: Record<string, ServiceTypeMeta> = {
   },
   pharmacy: {
     label: "ห้องยาและการเงิน",
+    labelEn: "Pharmacy & Cashier",
     order: 5,
     icon: Pill,
     iconBg: "bg-indigo-50",
@@ -85,6 +97,7 @@ const SERVICE_TYPE_META: Record<string, ServiceTypeMeta> = {
   },
   parking: {
     label: "ลานจอดรถและจุดรับ-ส่ง",
+    labelEn: "Parking & Drop-off",
     order: 6,
     icon: Car,
     iconBg: "bg-amber-50",
@@ -94,6 +107,7 @@ const SERVICE_TYPE_META: Record<string, ServiceTypeMeta> = {
   },
   other: {
     label: "จุดอำนวยความสะดวกอื่น ๆ",
+    labelEn: "Other Facilities",
     order: 99,
     icon: Info,
     iconBg: "bg-slate-100",
@@ -109,6 +123,7 @@ function getServiceTypeMeta(typeKey: string): ServiceTypeMeta {
     SERVICE_TYPE_META[key] || {
       ...SERVICE_TYPE_META.other,
       label: typeKey || SERVICE_TYPE_META.other.label,
+      labelEn: typeKey ? translateText(typeKey, "en") : SERVICE_TYPE_META.other.labelEn,
     }
   );
 }
@@ -125,13 +140,15 @@ export default function ServiceDirectory({
   onRetry,
   onNavigateToNode,
 }: ServiceDirectoryProps) {
+  const { lang, t } = useLanguage();
+
   const buildingNameById = useMemo(() => {
     const map = new Map<number, string>();
     for (const b of buildings) {
-      map.set(b.id, b.name);
+      map.set(b.id, getBuildingName(b, lang));
     }
     return map;
-  }, [buildings]);
+  }, [buildings, lang]);
 
   const groupedServices = useMemo(() => {
     const active = servicePoints.filter((s) => s.is_active !== false);
@@ -157,21 +174,25 @@ export default function ServiceDirectory({
       {isLoading ? (
         <div className="rounded-2xl bg-white border border-slate-200 p-8 flex flex-col items-center justify-center gap-2 text-slate-500">
           <Loader2 className="w-6 h-6 animate-spin text-[#0F766E]" />
-          <span className="text-sm">กำลังโหลดข้อมูลจุดบริการ...</span>
+          <span className="text-sm">
+            {t("กำลังโหลดข้อมูลจุดบริการ...", "Loading service points...")}
+          </span>
         </div>
       ) : error ? (
         <div className="rounded-2xl bg-rose-50 border border-rose-200 p-4 flex items-start gap-3">
           <ShieldAlert className="w-5 h-5 text-[#BE123C] shrink-0 mt-0.5" />
-          <div className="space-y-2">
-            <p className="text-sm font-semibold text-[#BE123C]">{error}</p>
+          <div className="space-y-2 min-w-0">
+            <p className="text-sm font-semibold text-[#BE123C]">
+              {translateText(error, lang)}
+            </p>
             {onRetry && (
               <button
                 type="button"
                 onClick={onRetry}
                 className="min-h-[40px] px-3.5 rounded-lg bg-white border border-rose-200 text-xs font-bold text-[#BE123C] inline-flex items-center gap-1.5 cursor-pointer"
               >
-                <RefreshCw className="w-3.5 h-3.5" />
-                <span>ลองโหลดใหม่</span>
+                <RefreshCw className="w-3.5 h-3.5 shrink-0" />
+                <span>{t("ลองโหลดใหม่", "Retry")}</span>
               </button>
             )}
           </div>
@@ -179,10 +200,13 @@ export default function ServiceDirectory({
       ) : groupedServices.length === 0 ? (
         <div className="rounded-2xl bg-white border border-slate-200 p-6 text-center space-y-1.5">
           <p className="font-heading text-sm font-bold text-slate-800">
-            ยังไม่มีข้อมูลจุดบริการในระบบ
+            {t("ยังไม่มีข้อมูลจุดบริการในระบบ", "No service points available")}
           </p>
           <p className="text-xs text-slate-500">
-            เจ้าหน้าที่สามารถเพิ่มจุดบริการและหมายเลขโทรศัพท์ได้จากระบบหลังบ้าน
+            {t(
+              "เจ้าหน้าที่สามารถเพิ่มจุดบริการและหมายเลขโทรศัพท์ได้จากระบบหลังบ้าน",
+              "Staff can add service points and phone numbers from the admin panel."
+            )}
           </p>
         </div>
       ) : (
@@ -203,16 +227,21 @@ export default function ServiceDirectory({
                 </div>
                 <div className="min-w-0">
                   <h2 className="font-heading text-sm sm:text-[15px] font-bold text-[#0F172A] leading-snug">
-                    {meta.label}
+                    {t(meta.label, meta.labelEn)}
                   </h2>
                   <p className="text-xs text-slate-500">
-                    {items.length} จุดบริการ
+                    {items.length}{" "}
+                    {t(
+                      "จุดบริการ",
+                      items.length === 1 ? "service point" : "service points"
+                    )}
                   </p>
                 </div>
               </div>
 
               <div className="space-y-2.5">
                 {items.map((sp) => {
+                  const spText = getServicePointText(sp, lang);
                   const linkedBuildingName = sp.node_id
                     ? buildingNameById.get(sp.node_id)
                     : null;
@@ -229,9 +258,9 @@ export default function ServiceDirectory({
                             isEmergency ? "text-[#BE123C]" : "text-[#0F172A]"
                           }`}
                         >
-                          {sp.name}
+                          {spText.name}
                         </p>
-                        {sp.description && (
+                        {spText.description && (
                           <p
                             className={`text-xs leading-relaxed ${
                               isEmergency
@@ -239,13 +268,15 @@ export default function ServiceDirectory({
                                 : "text-slate-600"
                             }`}
                           >
-                            {sp.description}
+                            {spText.description}
                           </p>
                         )}
                         {linkedBuildingName && (
-                          <p className="text-[11.5px] font-semibold text-[#0F766E] inline-flex items-center gap-1 pt-0.5">
+                          <p className="text-[11.5px] font-semibold text-[#0F766E] inline-flex items-center gap-1 pt-0.5 min-w-0">
                             <Building2 className="w-3.5 h-3.5 shrink-0" />
-                            <span>ตำแหน่ง: {linkedBuildingName}</span>
+                            <span>
+                              {t("ตำแหน่ง", "Location")}: {linkedBuildingName}
+                            </span>
                           </p>
                         )}
                       </div>
@@ -255,24 +286,28 @@ export default function ServiceDirectory({
                           <button
                             type="button"
                             onClick={() => onNavigateToNode(sp.node_id!)}
-                            className="min-h-[40px] px-3.5 rounded-xl bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer"
+                            className="min-h-[40px] px-3.5 rounded-xl bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer whitespace-nowrap"
                           >
-                            <Navigation className="w-3.5 h-3.5" />
-                            <span>ดูเส้นทาง / นำทาง</span>
+                            <Navigation className="w-3.5 h-3.5 shrink-0" />
+                            <span>
+                              {t("ดูเส้นทาง / นำทาง", "Directions / Navigate")}
+                            </span>
                           </button>
                         )}
 
                         {telHref && (
                           <a
                             href={`tel:${telHref}`}
-                            className={`min-h-[40px] px-3.5 rounded-xl border text-xs font-bold inline-flex items-center gap-1.5 transition-colors ${
+                            className={`min-h-[40px] px-3.5 rounded-xl border text-xs font-bold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
                               isEmergency
                                 ? "bg-[#BE123C] border-[#BE123C] text-white hover:bg-rose-800"
                                 : "bg-white border-slate-200 text-slate-700 hover:border-teal-300 hover:text-[#0F766E]"
                             }`}
                           >
-                            <Phone className="w-3.5 h-3.5" />
-                            <span>โทร {sp.phone}</span>
+                            <Phone className="w-3.5 h-3.5 shrink-0" />
+                            <span>
+                              {t("โทร", "Call")} {sp.phone}
+                            </span>
                           </a>
                         )}
                       </div>

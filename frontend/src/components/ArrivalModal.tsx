@@ -12,7 +12,14 @@ import {
   X,
 } from "lucide-react";
 import { getBuildingImages, type Category, type MapNode } from "@/lib/api";
+import { useLanguage } from "@/contexts/LanguageContext";
 import { classifyBuilding } from "@/lib/hospital";
+import {
+  formatDistance,
+  getBuildingName,
+  translateMultiline,
+  translateText,
+} from "@/lib/hospitalTranslations";
 
 interface ArrivalModalProps {
   building: MapNode;
@@ -29,9 +36,12 @@ export default function ArrivalModal({
   onClose,
   onSearchAnother,
 }: ArrivalModalProps) {
+  const { lang, t } = useLanguage();
   const [photoIdx, setPhotoIdx] = useState(0);
   const badge = classifyBuilding(building, categories);
   const images = useMemo(() => getBuildingImages(building), [building]);
+  const buildingName = getBuildingName(building, lang);
+  const distanceLabel = formatDistance(distanceMeters, lang);
 
   return (
     <div
@@ -46,7 +56,7 @@ export default function ArrivalModal({
           <button
             type="button"
             onClick={onClose}
-            aria-label="ปิดหน้าต่าง"
+            aria-label={t("ปิดหน้าต่าง", "Close dialog")}
             className="w-10 h-10 rounded-xl bg-white/15 hover:bg-white/25 text-white absolute top-3.5 right-3.5 flex items-center justify-center transition-colors cursor-pointer"
           >
             <X className="w-5 h-5" />
@@ -58,14 +68,16 @@ export default function ArrivalModal({
             </div>
             <div className="min-w-0">
               <span className="inline-flex items-center gap-1 text-xs font-semibold text-teal-100">
-                <MapPin className="w-3.5 h-3.5" />
-                <span>อยู่ในระยะ {Math.max(0, Math.round(distanceMeters))} เมตร</span>
+                <MapPin className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  {t(`อยู่ในระยะ ${distanceLabel}`, `Within ${distanceLabel}`)}
+                </span>
               </span>
               <h2
                 id="arrival-modal-title"
                 className="font-heading text-xl font-bold leading-tight mt-0.5"
               >
-                ถึงจุดหมายแล้ว
+                {t("ถึงจุดหมายแล้ว", "You have arrived")}
               </h2>
             </div>
           </div>
@@ -76,19 +88,21 @@ export default function ArrivalModal({
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0">
               <h3 className="font-heading text-lg font-bold text-[#0F172A] leading-snug">
-                {building.name}
+                {buildingName}
               </h3>
-              <p className="text-xs text-slate-500 mt-0.5">{badge.subtitle}</p>
+              <p className="text-xs text-slate-500 mt-0.5">
+                {translateText(badge.subtitle, lang)}
+              </p>
             </div>
             <span
-              className="shrink-0 inline-flex items-center px-2.5 py-1 rounded-lg text-xs font-bold border"
+              className="shrink-0 whitespace-nowrap inline-flex items-center px-2.5 py-1 rounded-lg text-xs font-bold border"
               style={{
                 color: badge.badgeStyle.text,
                 backgroundColor: badge.badgeStyle.bg,
                 borderColor: badge.badgeStyle.border,
               }}
             >
-              {badge.badgeLabel}
+              {translateText(badge.badgeLabel, lang)}
             </span>
           </div>
 
@@ -99,7 +113,7 @@ export default function ArrivalModal({
                 {/* eslint-disable-next-line @next/next/no-img-element */}
                 <img
                   src={images[photoIdx] || images[0]}
-                  alt={`ภาพด้านหน้า ${building.name}`}
+                  alt={t(`ภาพด้านหน้า ${buildingName}`, `Front view of ${buildingName}`)}
                   className="w-full h-48 object-cover"
                 />
                 {images.length > 1 && (
@@ -114,7 +128,7 @@ export default function ArrivalModal({
                           prev === 0 ? images.length - 1 : prev - 1
                         )
                       }
-                      aria-label="รูปก่อนหน้า"
+                      aria-label={t("รูปก่อนหน้า", "Previous photo")}
                       className="w-8 h-8 rounded-full bg-white/90 hover:bg-white text-slate-800 shadow absolute left-2 top-1/2 -translate-y-1/2 flex items-center justify-center cursor-pointer"
                     >
                       <ChevronLeft className="w-4 h-4" />
@@ -126,7 +140,7 @@ export default function ArrivalModal({
                           prev === images.length - 1 ? 0 : prev + 1
                         )
                       }
-                      aria-label="รูปถัดไป"
+                      aria-label={t("รูปถัดไป", "Next photo")}
                       className="w-8 h-8 rounded-full bg-white/90 hover:bg-white text-slate-800 shadow absolute right-2 top-1/2 -translate-y-1/2 flex items-center justify-center cursor-pointer"
                     >
                       <ChevronRight className="w-4 h-4" />
@@ -149,7 +163,7 @@ export default function ArrivalModal({
                       {/* eslint-disable-next-line @next/next/no-img-element */}
                       <img
                         src={url}
-                        alt={`รูปที่ ${idx + 1}`}
+                        alt={t(`รูปที่ ${idx + 1}`, `Photo ${idx + 1}`)}
                         className="w-full h-full object-cover"
                       />
                     </button>
@@ -163,7 +177,19 @@ export default function ArrivalModal({
                 <Building2 className="w-5 h-5" />
               </div>
               <p className="text-xs leading-relaxed">
-                คุณมาถึงบริเวณด้านหน้า <strong className="text-slate-700">{building.name}</strong> แล้ว กรุณาสังเกตป้ายทางเข้าอาคาร
+                {lang === "en" ? (
+                  <>
+                    You have arrived at{" "}
+                    <strong className="text-slate-700">{buildingName}</strong>.
+                    Please look for the building entrance signs.
+                  </>
+                ) : (
+                  <>
+                    คุณมาถึงบริเวณด้านหน้า{" "}
+                    <strong className="text-slate-700">{buildingName}</strong>{" "}
+                    แล้ว กรุณาสังเกตป้ายทางเข้าอาคาร
+                  </>
+                )}
               </p>
             </div>
           )}
@@ -172,12 +198,15 @@ export default function ArrivalModal({
           <div className="rounded-2xl bg-teal-50/85 border border-teal-200 p-4 space-y-1.5">
             <div className="flex items-center gap-2 text-sm font-bold text-[#0F766E]">
               <Info className="w-4 h-4 shrink-0" />
-              <span>คำแนะนำการเดินภายในอาคาร</span>
+              <span>{t("คำแนะนำการเดินภายในอาคาร", "Indoor Wayfinding Guide")}</span>
             </div>
             <p className="text-sm text-slate-800 leading-relaxed whitespace-pre-line">
               {building.indoor_guide
-                ? building.indoor_guide
-                : "สามารถสอบถามจุดประชาสัมพันธ์หรือเจ้าหน้าที่บริเวณโถงชั้น 1 เพื่อไปยังห้องตรวจหรือหอผู้ป่วยที่ต้องการ"}
+                ? translateMultiline(building.indoor_guide, lang)
+                : t(
+                    "สามารถสอบถามจุดประชาสัมพันธ์หรือเจ้าหน้าที่บริเวณโถงชั้น 1 เพื่อไปยังห้องตรวจหรือหอผู้ป่วยที่ต้องการ",
+                    "Please ask the information desk or staff in the 1st-floor lobby for directions to your clinic or ward."
+                  )}
             </p>
           </div>
 
@@ -188,16 +217,16 @@ export default function ArrivalModal({
               onClick={onClose}
               className="min-h-[48px] px-4 rounded-xl bg-[#0F766E] hover:bg-[#115E59] text-white text-sm font-bold flex items-center justify-center gap-2 shadow-sm transition-colors cursor-pointer"
             >
-              <CheckCircle2 className="w-4 h-4" />
-              <span>รับทราบ</span>
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>{t("รับทราบ", "Got it")}</span>
             </button>
             <button
               type="button"
               onClick={onSearchAnother}
               className="min-h-[48px] px-4 rounded-xl bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 text-sm font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer"
             >
-              <Search className="w-4 h-4 text-[#0F766E]" />
-              <span>ค้นหาอาคารอื่น</span>
+              <Search className="w-4 h-4 text-[#0F766E] shrink-0" />
+              <span>{t("ค้นหาอาคารอื่น", "Search another building")}</span>
             </button>
           </div>
         </div>

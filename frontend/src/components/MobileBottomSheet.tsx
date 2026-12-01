@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useLanguage } from "@/contexts/LanguageContext";
 
 export type SheetDetent = "peek" | "half" | "full";
 
@@ -32,6 +33,7 @@ export default function MobileBottomSheet({
   stickySubHeader,
   children,
 }: MobileBottomSheetProps) {
+  const { t } = useLanguage();
   const [viewportH, setViewportH] = useState<number>(800);
   const [dragTranslateY, setDragTranslateY] = useState<number | null>(null);
   const bodyScrollRef = useRef<HTMLDivElement | null>(null);
@@ -300,7 +302,7 @@ export default function MobileBottomSheet({
                 detent === "peek" ? "half" : detent === "half" ? "full" : "peek"
               )
             }
-            aria-label="ปรับระดับแผงข้อมูล"
+            aria-label={t("ปรับระดับแผงข้อมูล", "Resize bottom sheet")}
             className="w-10 h-1.5 rounded-full bg-slate-300/90 hover:bg-slate-400 transition-colors cursor-pointer"
           />
         </div>

@@ -38,10 +38,18 @@ import type { MapViewMode } from "@/lib/hospital3d";
 import {
   buildActiveNavigationSteps,
   computeRouteProgress,
-  speakThaiNavigation,
+  speakNavigation,
   stopThaiNavigationSpeech,
 } from "@/lib/navigation";
 import { rankBuildingsByQuery } from "@/lib/search";
+import { LanguageProvider, useLanguage } from "@/contexts/LanguageContext";
+import {
+  formatDistance,
+  formatMinutes,
+  getBuildingName,
+  getCategoryName,
+  translateCategoryLabel,
+} from "@/lib/hospitalTranslations";
 import AnnouncementBanner from "@/components/AnnouncementBanner";
 import BuildingCard from "@/components/BuildingCard";
 import BuildingDetailView from "@/components/BuildingDetailView";
@@ -54,30 +62,28 @@ import FloatingSearchOverlay, {
 import MobileBottomSheet, {
   type SheetDetent,
 } from "@/components/MobileBottomSheet";
+import type { Public3DMapLiveController } from "@/components/maps/Public3DMap";
 
-const PublicNavigationMap = dynamic(
-  () => import("@/components/maps/PublicNavigationMap"),
-  {
-    ssr: false,
-    loading: () => (
-      <div className="w-full h-full bg-slate-100 flex flex-col items-center justify-center gap-2 text-slate-500">
-        <Loader2 className="w-7 h-7 animate-spin text-[#0F766E]" />
-        <span className="text-sm font-medium">กำลังโหลดแผนที่ดาวเทียม...</span>
-      </div>
-    ),
-  }
-);
+function MapLoadingFallback() {
+  const { t } = useLanguage();
+  return (
+    <div className="w-full h-full bg-[#E6EDF4] flex flex-col items-center justify-center gap-2 text-slate-600">
+      <Loader2 className="w-7 h-7 animate-spin text-[#0F766E]" />
+      <span className="text-sm font-medium">
+        {t(
+          "กำลังโหลดแผนที่โรงพยาบาลสกลนคร...",
+          "Loading Sakon Nakhon Hospital map..."
+        )}
+      </span>
+    </div>
+  );
+}
 
 const Public3DMap = dynamic(
   () => import("@/components/maps/Public3DMap"),
   {
     ssr: false,
-    loading: () => (
-      <div className="w-full h-full bg-[#E6EDF4] flex flex-col items-center justify-center gap-2 text-slate-600">
-        <Loader2 className="w-7 h-7 animate-spin text-[#0F766E]" />
-        <span className="text-sm font-medium">กำลังโหลดแผนที่ 3D โรงพยาบาลสกลนคร...</span>
-      </div>
-    ),
+    loading: () => <MapLoadingFallback />,
   }
 );
 
@@ -88,6 +94,19 @@ const ARRIVAL_THRESHOLD_METERS = 15;
 const REROUTE_COOLDOWN_MS = 5000;
 
 export default function HomePage() {
+  return (
+    <LanguageProvider>
+      <HomePageContent />
+    </LanguageProvider>
+  );
+}
+
+function HomePageContent() {
+  const { lang, t, requestTranslations } = useLanguage();
+  const langRef = useRef(lang);
+  useEffect(() => {
+    langRef.current = lang;
+  }, [lang]);
   const [panelView, setPanelView] = useState<PanelView>("none");
   const [detailBuilding, setDetailBuilding] = useState<MapNode | null>(null);
   const [activeChipId, setActiveChipId] = useState<string | null>(null);
@@ -153,6 +172,28 @@ export default function HomePage() {
   const simDistanceRef = useRef<number>(0);
   const spokenKeysRef = useRef<Set<string>>(new Set());
 
+  // Imperative 60fps MapLibre pose controller & live refs (eliminates React re-render storm during navigation)
+  const mapControllerRef = useRef<Public3DMapLiveController | null>(null);
+  const isNavigatingRef = useRef<boolean>(false);
+  const isSimulatingWalkRef = useRef<boolean>(false);
+  const followUserRef = useRef<boolean>(false);
+  const liveCoordsRef = useRef<[number, number]>(HOSPITAL_CENTER);
+  const liveHeadingRef = useRef<number>(0);
+  const lastNavGpsCommitAtRef = useRef<number>(0);
+  const lastCompassStateAtRef = useRef<number>(0);
+
+  useEffect(() => {
+    isNavigatingRef.current = isNavigating;
+  }, [isNavigating]);
+
+  useEffect(() => {
+    isSimulatingWalkRef.current = isSimulatingWalk;
+  }, [isSimulatingWalk]);
+
+  useEffect(() => {
+    followUserRef.current = followUser;
+  }, [followUser]);
+
   // Arrival Detection Modal state
   const [showArrivalModal, setShowArrivalModal] = useState(false);
   const [hasArrivedCurrentTarget, setHasArrivedCurrentTarget] = useState(false);
@@ -204,8 +245,15 @@ export default function HomePage() {
 
   // Active Turn-by-Turn Steps & Live Progression (passed vs remaining path, distance to next turn, ETA)
   const navSteps = useMemo(
-    () => buildActiveNavigationSteps(routeData),
-    [routeData]
+    () =>
+      buildActiveNavigationSteps(
+        routeData,
+        lang,
+        routeData?.target_building
+          ? getBuildingName(routeData.target_building, lang)
+          : undefined
+      ),
+    [routeData, lang]
   );
 
   const navProgress = useMemo(() => {
@@ -233,15 +281,15 @@ export default function HomePage() {
 
   const effectiveOriginLabel = useMemo(() => {
     if (mockGpsEnabled) {
-      return "พิกัดจำลอง (Mock GPS)";
+      return t("พิกัดจำลอง (Mock GPS)", "Simulated Location (Mock GPS)");
     }
     if (originMode === "building" && originBuilding) {
-      return originBuilding.name;
+      return getBuildingName(originBuilding, lang);
     }
     return gpsStatus === "ready"
-      ? "ตำแหน่งปัจจุบัน (GPS)"
-      : "จุดเริ่มต้น รพ.สกลนคร";
-  }, [mockGpsEnabled, originMode, originBuilding, gpsStatus]);
+      ? t("ตำแหน่งปัจจุบัน (GPS)", "Current Location (GPS)")
+      : t("จุดเริ่มต้น รพ.สกลนคร", "Sakon Nakhon Hospital Entrance");
+  }, [mockGpsEnabled, originMode, originBuilding, gpsStatus, lang, t]);
 
   const fetchBuildings = useCallback(async (queryText: string) => {
     setIsLoadingBuildings(true);
@@ -262,7 +310,12 @@ export default function HomePage() {
       }
     } catch (err) {
       setBuildingsError(
-        extractApiError(err, "ไม่สามารถดึงรายชื่ออาคารได้ในขณะนี้")
+        extractApiError(
+          err,
+          langRef.current === "en"
+            ? "Unable to load buildings at this time"
+            : "ไม่สามารถดึงรายชื่ออาคารได้ในขณะนี้"
+        )
       );
     } finally {
       setIsLoadingBuildings(false);
@@ -286,7 +339,12 @@ export default function HomePage() {
       setServicePoints(spResult.value.data);
     } else if (spResult.status === "rejected") {
       setServicesError(
-        extractApiError(spResult.reason, "ไม่สามารถโหลดข้อมูลจุดบริการได้ในขณะนี้")
+        extractApiError(
+          spResult.reason,
+          langRef.current === "en"
+            ? "Unable to load service points at this time"
+            : "ไม่สามารถโหลดข้อมูลจุดบริการได้ในขณะนี้"
+        )
       );
     }
     setIsLoadingServices(false);
@@ -320,20 +378,22 @@ export default function HomePage() {
       lastGoodAccuracyRef.current = accuracy;
     }
 
-    setUserGpsCoords((prev) => {
-      if (!hasInitialGpsFixRef.current) {
-        hasInitialGpsFixRef.current = true;
-        prevMovementCoordsRef.current = [rawLat, rawLng];
-        return [rawLat, rawLng];
-      }
+    const prevCoords = liveCoordsRef.current;
+    let nextCoords: [number, number];
+    let jumpMeters = 0;
 
-      const jumpMeters = calculateDistanceMeters(
-        prev[0],
-        prev[1],
+    if (!hasInitialGpsFixRef.current) {
+      hasInitialGpsFixRef.current = true;
+      prevMovementCoordsRef.current = [rawLat, rawLng];
+      nextCoords = [rawLat, rawLng];
+      jumpMeters = 999;
+    } else {
+      jumpMeters = calculateDistanceMeters(
+        prevCoords[0],
+        prevCoords[1],
         rawLat,
         rawLng
       );
-
       // Adaptive smoothing: suppress standing-still jitter while staying instant when walking
       let alpha = 1;
       if (jumpMeters < 1.2 && accuracy > 8) {
@@ -341,18 +401,21 @@ export default function HomePage() {
       } else if (jumpMeters < 8) {
         alpha = 0.65;
       }
-
-      return [
-        prev[0] + (rawLat - prev[0]) * alpha,
-        prev[1] + (rawLng - prev[1]) * alpha,
+      nextCoords = [
+        prevCoords[0] + (rawLat - prevCoords[0]) * alpha,
+        prevCoords[1] + (rawLng - prevCoords[1]) * alpha,
       ];
-    });
+    }
+
+    liveCoordsRef.current = nextCoords;
 
     // Use GPS course heading as fallback when walking (>= 0.5 m/s) and no live compass signal
     const hasFreshCompass =
       hasAbsoluteCompassRef.current &&
       Date.now() - lastCompassAtRef.current < 4000;
     const speed = typeof pos.coords.speed === "number" ? pos.coords.speed : 0;
+    let nextHeading = liveHeadingRef.current;
+    let headingChanged = false;
     if (
       !hasFreshCompass &&
       typeof pos.coords.heading === "number" &&
@@ -361,10 +424,33 @@ export default function HomePage() {
       (speed >= 0.5 || pos.coords.speed === null)
     ) {
       const gpsHeading = ((pos.coords.heading % 360) + 360) % 360;
-      setUserHeadingDeg((prev) => {
-        const diff = ((gpsHeading - prev + 540) % 360) - 180;
-        return ((prev + diff * 0.45) % 360 + 360) % 360;
+      const diff = ((gpsHeading - nextHeading + 540) % 360) - 180;
+      nextHeading = ((nextHeading + diff * 0.45) % 360 + 360) % 360;
+      liveHeadingRef.current = nextHeading;
+      headingChanged = true;
+    }
+
+    if (isNavigatingRef.current) {
+      // Update MapLibre marker & camera imperatively with zero React overhead
+      mapControllerRef.current?.updateLivePose(nextCoords, nextHeading, {
+        followCamera: followUserRef.current,
+        useJumpTo: false,
       });
+      // Throttle React UI state updates (ETA / remaining meters / turns) to >= 1m change or >= 300ms
+      const now = performance.now();
+      if (jumpMeters >= 1 || now - lastNavGpsCommitAtRef.current >= 300) {
+        lastNavGpsCommitAtRef.current = now;
+        setUserGpsCoords(nextCoords);
+        if (headingChanged) {
+          setUserHeadingDeg(nextHeading);
+        }
+      }
+      return;
+    }
+
+    setUserGpsCoords(nextCoords);
+    if (headingChanged) {
+      setUserHeadingDeg(nextHeading);
     }
   }, []);
 
@@ -520,6 +606,61 @@ export default function HomePage() {
     }
   }, [fetchBuildings, fetchPublicMetadata, acquireGpsLocation]);
 
+  // Auto-translate admin-added DB content in both directions (TH -> EN when in EN mode, EN -> TH when in TH mode)
+  useEffect(() => {
+    const toTranslate: (string | null | undefined)[] = [];
+
+    for (const ann of announcements) {
+      if (lang === "th" || !ann.title_en) toTranslate.push(ann.title);
+      if (lang === "th" || !ann.message_en) toTranslate.push(ann.message);
+    }
+
+    const bList = allBuildings.length > 0 ? allBuildings : buildings;
+    for (const b of bList) {
+      if (lang === "th" || !b.name_en) toTranslate.push(b.name);
+      if (b.badge_label) toTranslate.push(b.badge_label);
+      if (b.indoor_guide) {
+        for (const line of b.indoor_guide.split(/\n/)) {
+          if (line.trim()) toTranslate.push(line);
+        }
+      }
+      for (const d of b.departments || []) {
+        if (lang === "th" || !d.name_en) toTranslate.push(d.name);
+      }
+    }
+
+    for (const sp of servicePoints) {
+      if (lang === "th" || !sp.name_en) toTranslate.push(sp.name);
+      if (lang === "th" || !sp.description_en) toTranslate.push(sp.description);
+    }
+
+    for (const cat of categories) {
+      if (lang === "th" || !cat.name_en) toTranslate.push(cat.name);
+    }
+
+    if (routeData) {
+      for (const edge of routeData.route_edges || []) {
+        toTranslate.push(edge.instruction);
+      }
+      for (const notice of routeData.closed_notices || []) {
+        toTranslate.push(notice.closure_reason);
+      }
+    }
+
+    if (toTranslate.length > 0) {
+      requestTranslations(toTranslate, lang);
+    }
+  }, [
+    lang,
+    announcements,
+    allBuildings,
+    buildings,
+    servicePoints,
+    categories,
+    routeData,
+    requestTranslations,
+  ]);
+
   // Continuous Real-Time GPS Watch whenever in live GPS mode (paused during Mock GPS or Simulate Walk)
   useEffect(() => {
     if (
@@ -556,15 +697,37 @@ export default function HomePage() {
     if (typeof window === "undefined" || mockGpsEnabled) return;
 
     const applyCompassReading = (heading: number) => {
+      if (isSimulatingWalkRef.current) return;
       hasAbsoluteCompassRef.current = true;
       lastCompassAtRef.current = Date.now();
       const normalized = ((heading % 360) + 360) % 360;
 
-      setUserHeadingDeg((prev) => {
-        const diff = ((normalized - prev + 540) % 360) - 180;
-        if (Math.abs(diff) < 1.2) return prev;
-        return ((prev + diff * 0.32) % 360 + 360) % 360;
-      });
+      const prev = liveHeadingRef.current;
+      const diff = ((normalized - prev + 540) % 360) - 180;
+      if (Math.abs(diff) < 1.2) return;
+      const smoothed = ((prev + diff * 0.32) % 360 + 360) % 360;
+      liveHeadingRef.current = smoothed;
+
+      if (isNavigatingRef.current) {
+        // Imperatively rotate marker & camera without triggering React re-render storm
+        mapControllerRef.current?.updateLivePose(
+          liveCoordsRef.current,
+          smoothed,
+          { followCamera: followUserRef.current, useJumpTo: false }
+        );
+        const now = performance.now();
+        if (now - lastCompassStateAtRef.current >= 300) {
+          lastCompassStateAtRef.current = now;
+          setUserHeadingDeg(smoothed);
+        }
+        return;
+      }
+
+      const now = performance.now();
+      if (now - lastCompassStateAtRef.current >= 100) {
+        lastCompassStateAtRef.current = now;
+        setUserHeadingDeg(smoothed);
+      }
     };
 
     const handleAbsoluteOrientation = (ev: DeviceOrientationEvent) => {
@@ -699,7 +862,9 @@ export default function HomePage() {
         setRouteError(
           extractApiError(
             err,
-            "ไม่สามารถค้นหาเส้นทางเดินไปยังอาคารปลายทางได้ในขณะนี้"
+            langRef.current === "en"
+              ? "Unable to find a walking route to the destination building at this time"
+              : "ไม่สามารถค้นหาเส้นทางเดินไปยังอาคารปลายทางได้ในขณะนี้"
           )
         );
       } finally {
@@ -814,29 +979,37 @@ export default function HomePage() {
     return () => clearInterval(timer);
   }, [mockGpsEnabled, isMockWalking, routeData]);
 
-  // Active Navigation: Smooth 1.4 m/s Simulate Walk along real route path (for Desktop testing)
+  // Active Navigation: Silky 60fps requestAnimationFrame Simulate Walk (1.4 m/s)
+  // Drives MapLibre marker & camera directly via mapControllerRef (0 React re-renders per frame);
+  // Throttles React UI state (ETA / remaining meters / turns) to >= 1m change or >= 300ms.
   useEffect(() => {
     if (!isNavigating || !isSimulatingWalk || !routeData?.path || routeData.path.length < 2) {
       return;
     }
-    const totalDistM = Math.max(1, navProgress?.totalDistanceM ?? routeData.total_distance_m ?? 1);
-    const tickMs = 100;
-    const stepMetersPerTick = 1.4 * (tickMs / 1000); // 1.4 m/s realistic walking speed
+    const path = routeData.path;
+    const totalDistM = Math.max(1, routeData.total_distance_m ?? 1);
+    const speedMps = 1.4; // realistic walking speed (m/s)
 
-    const timer = setInterval(() => {
-      const nextDist = Math.min(totalDistM, simDistanceRef.current + stepMetersPerTick);
-      const prevCoord = interpolateAlongPolyline(
-        routeData.path,
-        simDistanceRef.current / totalDistM
-      );
-      const nextCoord = interpolateAlongPolyline(
-        routeData.path,
-        nextDist / totalDistM
-      );
+    let rafId = 0;
+    let lastFrameAt = performance.now();
+    let lastUiCommitAt = 0;
+    let lastCommittedMeter = Math.floor(simDistanceRef.current);
+    let cancelled = false;
+
+    const tick = (now: number) => {
+      if (cancelled) return;
+      const dtSec = Math.min(0.1, Math.max(0, (now - lastFrameAt) / 1000));
+      lastFrameAt = now;
+
+      const prevDist = simDistanceRef.current;
+      const nextDist = Math.min(totalDistM, prevDist + speedMps * dtSec);
+      const prevCoord = interpolateAlongPolyline(path, prevDist / totalDistM);
+      const nextCoord = interpolateAlongPolyline(path, nextDist / totalDistM);
       simDistanceRef.current = nextDist;
 
       if (nextCoord) {
-        setUserGpsCoords(nextCoord);
+        liveCoordsRef.current = nextCoord;
+        let heading = liveHeadingRef.current;
         if (prevCoord) {
           const moved = calculateDistanceMeters(
             prevCoord[0],
@@ -844,37 +1017,72 @@ export default function HomePage() {
             nextCoord[0],
             nextCoord[1]
           );
-          if (moved >= 0.05) {
-            setUserHeadingDeg(
-              calculateBearing(prevCoord[0], prevCoord[1], nextCoord[0], nextCoord[1])
+          if (moved >= 0.02) {
+            heading = calculateBearing(
+              prevCoord[0],
+              prevCoord[1],
+              nextCoord[0],
+              nextCoord[1]
             );
+            liveHeadingRef.current = heading;
           }
+        }
+
+        // 1. Direct 60fps imperative MapLibre marker + jumpTo camera update (ZERO React setState!)
+        mapControllerRef.current?.updateLivePose(nextCoord, heading, {
+          followCamera: followUserRef.current,
+          useJumpTo: true,
+        });
+
+        // 2. Throttle React UI text updates (distance / ETA / next turn / voice) to >= 1m OR >= 300ms
+        const currentMeter = Math.floor(nextDist);
+        const arrived = nextDist >= totalDistM;
+        if (
+          arrived ||
+          (currentMeter !== lastCommittedMeter && now - lastUiCommitAt >= 300) ||
+          now - lastUiCommitAt >= 500
+        ) {
+          lastCommittedMeter = currentMeter;
+          lastUiCommitAt = now;
+          setUserGpsCoords(nextCoord);
+          setUserHeadingDeg(heading);
         }
       }
 
       if (nextDist >= totalDistM) {
         setIsSimulatingWalk(false);
+        return;
       }
-    }, tickMs);
 
-    return () => clearInterval(timer);
-  }, [isNavigating, isSimulatingWalk, routeData, navProgress?.totalDistanceM]);
+      rafId = window.requestAnimationFrame(tick);
+    };
 
-  // Active Navigation: Thai Voice Guidance (speaks once per approaching turn <= 15m & on arrival)
+    rafId = window.requestAnimationFrame(tick);
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(rafId);
+    };
+  }, [isNavigating, isSimulatingWalk, routeData]);
+
+  // Active Navigation: Voice Guidance (speaks once per approaching turn <= 15m & on arrival in TH / EN)
   useEffect(() => {
     if (!isNavigating || !voiceEnabled || !navProgress || !routeData) return;
 
     const routeKey = `${routeData.target_building.id}-${routeData.path.length}-${Math.round(
       routeData.total_distance_m
-    )}`;
+    )}-${lang}`;
+    const targetDisplayName = getBuildingName(routeData.target_building, lang);
 
     if (navProgress.hasArrived) {
       const arriveKey = `${routeKey}-arrive`;
       if (!spokenKeysRef.current.has(arriveKey)) {
         spokenKeysRef.current.add(arriveKey);
-        speakThaiNavigation(
-          `ถึงจุดหมายแล้ว ${routeData.target_building.name}`,
-          voiceEnabled
+        speakNavigation(
+          lang === "en"
+            ? `You have arrived at ${targetDisplayName}`
+            : `ถึงจุดหมายแล้ว ${targetDisplayName}`,
+          voiceEnabled,
+          lang
         );
       }
       return;
@@ -891,14 +1099,17 @@ export default function HomePage() {
         const distSpeech =
           navProgress.distanceToNextTurnM <= 3
             ? ""
-            : `อีก ${navProgress.distanceToNextTurnM} เมตร `;
-        speakThaiNavigation(
+            : lang === "en"
+              ? `In ${navProgress.distanceToNextTurnM} meters, `
+              : `อีก ${navProgress.distanceToNextTurnM} เมตร `;
+        speakNavigation(
           `${distSpeech}${navProgress.nextStep.instruction}`,
-          voiceEnabled
+          voiceEnabled,
+          lang
         );
       }
     }
-  }, [isNavigating, voiceEnabled, navProgress, routeData]);
+  }, [isNavigating, voiceEnabled, navProgress, routeData, lang]);
 
   // Cleanup voice synthesis on unmount
   useEffect(() => {
@@ -922,6 +1133,7 @@ export default function HomePage() {
     if (originMode === "building" && routeData.path.length > 0) {
       setOriginMode("gps");
       setOriginBuildingId(null);
+      liveCoordsRef.current = routeData.path[0];
       setUserGpsCoords(routeData.path[0]);
     }
     simDistanceRef.current = 0;
@@ -932,12 +1144,18 @@ export default function HomePage() {
     setHeadingUpMode(true);
     setIsNavigating(true);
 
-    const firstInstruction = navSteps[0]?.instruction || "เดินตรงไปตามเส้นทาง";
+    const firstInstruction =
+      navSteps[0]?.instruction ||
+      t("เดินตรงไปตามเส้นทาง", "Continue straight along the route");
+    const targetDisplayName = getBuildingName(routeData.target_building, lang);
     const startKey = `${routeData.target_building.id}-start`;
     spokenKeysRef.current.add(startKey);
-    speakThaiNavigation(
-      `เริ่มนำทางไปยัง ${routeData.target_building.name} ${firstInstruction}`,
-      voiceEnabled
+    speakNavigation(
+      lang === "en"
+        ? `Starting navigation to ${targetDisplayName}. ${firstInstruction}`
+        : `เริ่มนำทางไปยัง ${targetDisplayName} ${firstInstruction}`,
+      voiceEnabled,
+      lang
     );
   }, [
     routeData,
@@ -945,6 +1163,8 @@ export default function HomePage() {
     originMode,
     navSteps,
     voiceEnabled,
+    lang,
+    t,
     requestCompassPermission,
   ]);
 
@@ -972,6 +1192,11 @@ export default function HomePage() {
     });
   }, []);
 
+  const navProgressRef = useRef(navProgress);
+  useEffect(() => {
+    navProgressRef.current = navProgress;
+  }, [navProgress]);
+
   const handleToggleSimulateWalk = useCallback(() => {
     if (!routeData?.path || routeData.path.length < 2) return;
     setIsSimulatingWalk((prev) => {
@@ -983,14 +1208,16 @@ export default function HomePage() {
         setIsMockWalking(false);
         setFollowUser(true);
         setHeadingUpMode(true);
-        const totalM = navProgress?.totalDistanceM ?? routeData.total_distance_m ?? 0;
-        const currM = navProgress?.traveledDistanceM ?? 0;
-        if (navProgress?.hasArrived || currM >= totalM - 5) {
+        const latestProgress = navProgressRef.current;
+        const totalM = latestProgress?.totalDistanceM ?? routeData.total_distance_m ?? 0;
+        const currM = latestProgress?.traveledDistanceM ?? 0;
+        if (latestProgress?.hasArrived || currM >= totalM - 5) {
           // Restart simulation cleanly from the beginning of the route
           simDistanceRef.current = 0;
           dismissedArrivalKeyRef.current = null;
           setShowArrivalModal(false);
           spokenKeysRef.current.clear();
+          liveCoordsRef.current = routeData.path[0];
           setUserGpsCoords(routeData.path[0]);
         } else {
           simDistanceRef.current = currM;
@@ -998,7 +1225,7 @@ export default function HomePage() {
       }
       return next;
     });
-  }, [routeData, navProgress]);
+  }, [routeData]);
 
   const handleSelectRoute = useCallback((building: MapNode) => {
     dismissedArrivalKeyRef.current = null;
@@ -1157,8 +1384,8 @@ export default function HomePage() {
     }
   };
 
-  // Mock GPS Handlers
-  const handleToggleMockGps = () => {
+  // Mock GPS Handlers (memoized with useCallback so React.memo(Public3DMap) avoids unnecessary re-renders)
+  const handleToggleMockGps = useCallback(() => {
     setMockGpsEnabled((prev) => {
       const next = !prev;
       if (next) {
@@ -1169,16 +1396,17 @@ export default function HomePage() {
       }
       return next;
     });
-  };
+  }, []);
 
   const handleMockMapClick = useCallback((lat: number, lng: number) => {
     setIsMockWalking(false);
     setOriginMode("gps");
     setOriginBuildingId(null);
+    liveCoordsRef.current = [lat, lng];
     setUserGpsCoords([lat, lng]);
   }, []);
 
-  const handleToggleMockWalk = () => {
+  const handleToggleMockWalk = useCallback(() => {
     if (!routeData?.path || routeData.path.length < 2) return;
     setOriginMode("gps");
     setOriginBuildingId(null);
@@ -1186,49 +1414,60 @@ export default function HomePage() {
       dismissedArrivalKeyRef.current = null;
       setShowArrivalModal(false);
       setMockWalkProgress(0);
+      liveCoordsRef.current = routeData.path[0];
       setUserGpsCoords(routeData.path[0]);
       setIsMockWalking(true);
       return;
     }
     setIsMockWalking((prev) => !prev);
-  };
+  }, [routeData, mockWalkProgress]);
 
-  const handleChangeMockProgress = (progressPercent: number) => {
-    if (!routeData?.path || routeData.path.length < 2) return;
-    setIsMockWalking(false);
-    setOriginMode("gps");
-    setOriginBuildingId(null);
-    setMockWalkProgress(progressPercent);
-    const coord = interpolateAlongPolyline(
-      routeData.path,
-      progressPercent / 100
-    );
-    if (coord) {
-      setUserGpsCoords(coord);
-    }
-  };
+  const handleChangeMockProgress = useCallback(
+    (progressPercent: number) => {
+      if (!routeData?.path || routeData.path.length < 2) return;
+      setIsMockWalking(false);
+      setOriginMode("gps");
+      setOriginBuildingId(null);
+      setMockWalkProgress(progressPercent);
+      const coord = interpolateAlongPolyline(
+        routeData.path,
+        progressPercent / 100
+      );
+      if (coord) {
+        liveCoordsRef.current = coord;
+        setUserGpsCoords(coord);
+      }
+    },
+    [routeData]
+  );
 
-  const handleResetMockWalk = () => {
+  const handleResetMockWalk = useCallback(() => {
     if (!routeData?.path || routeData.path.length === 0) return;
     setIsMockWalking(false);
     dismissedArrivalKeyRef.current = null;
     setShowArrivalModal(false);
     setMockWalkProgress(0);
+    liveCoordsRef.current = routeData.path[0];
     setUserGpsCoords(routeData.path[0]);
-  };
+  }, [routeData]);
 
   // Dynamic filter chips built from GET /api/categories (with graceful fallback)
   const filterChips = useMemo<FilterChipOption[]>(() => {
-    if (categories.length === 0) return FILTER_CHIPS;
+    if (categories.length === 0) {
+      return FILTER_CHIPS.map((chip) => ({
+        ...chip,
+        label: translateCategoryLabel(chip.id, chip.label, lang),
+      }));
+    }
     return [
-      { id: "all", label: "ทั้งหมด" },
+      { id: "all", label: t("ทั้งหมด", "All") },
       ...categories.map((cat) => ({
         id: cat.slug,
-        label: cat.name,
+        label: getCategoryName(cat, lang),
         colorHex: cat.color_hex,
       })),
     ];
-  }, [categories]);
+  }, [categories, lang, t]);
 
   // Live ranked building list: filters instantly as user types (including fuzzy/near matches & departments)
   const filteredBuildings = useMemo(() => {
@@ -1265,10 +1504,11 @@ export default function HomePage() {
           </div>
           <div className="min-w-0">
             <p className="text-xs font-bold text-[#0F766E]">
-              ตั้งจุดเริ่มต้นจาก QR Code แล้ว
+              {t("ตั้งจุดเริ่มต้นจาก QR Code แล้ว", "Starting point set from QR Code")}
             </p>
             <p className="text-xs text-slate-700 truncate">
-              {qrOriginNode.name || `จุดพิกัด #${qrOriginNode.id}`} • เลือกอาคารปลายทางได้เลย
+              {getBuildingName(qrOriginNode, lang)} •{" "}
+              {t("เลือกอาคารปลายทางได้เลย", "Choose a destination building")}
             </p>
           </div>
         </div>
@@ -1276,14 +1516,14 @@ export default function HomePage() {
           <button
             type="button"
             onClick={() => handleChangeOriginMode("gps")}
-            className="min-h-[34px] px-2.5 rounded-lg bg-white border border-teal-200 text-[11px] font-bold text-[#0F766E] hover:bg-teal-100/60 cursor-pointer"
+            className="min-h-[34px] px-2.5 rounded-lg bg-white border border-teal-200 text-[11px] font-bold text-[#0F766E] hover:bg-teal-100/60 cursor-pointer whitespace-nowrap"
           >
-            ใช้ GPS
+            {t("ใช้ GPS", "Use GPS")}
           </button>
           <button
             type="button"
             onClick={() => setQrBannerDismissed(true)}
-            aria-label="ปิดแถบแจ้งจุดเริ่มต้น QR"
+            aria-label={t("ปิดแถบแจ้งจุดเริ่มต้น QR", "Close QR start notice")}
             className="w-7 h-7 rounded-lg hover:bg-teal-100 text-teal-700 flex items-center justify-center cursor-pointer"
           >
             <X className="w-3.5 h-3.5" />
@@ -1338,7 +1578,9 @@ export default function HomePage() {
       {isLoadingBuildings ? (
         <div className="rounded-2xl bg-slate-50 border border-slate-200/80 p-8 flex flex-col items-center justify-center gap-2 text-slate-500">
           <Loader2 className="w-6 h-6 animate-spin text-[#0F766E]" />
-          <span className="text-sm">กำลังโหลดข้อมูลอาคาร...</span>
+          <span className="text-sm">
+            {t("กำลังโหลดข้อมูลอาคาร...", "Loading buildings...")}
+          </span>
         </div>
       ) : buildingsError ? (
         <div className="rounded-2xl bg-rose-50 border border-rose-200 p-4 flex items-start gap-3">
@@ -1352,17 +1594,23 @@ export default function HomePage() {
               onClick={() => fetchBuildings(appliedQuery)}
               className="min-h-[38px] px-3.5 rounded-xl bg-white border border-rose-200 text-xs font-bold text-[#BE123C] cursor-pointer"
             >
-              ลองใหม่
+              {t("ลองใหม่", "Retry")}
             </button>
           </div>
         </div>
       ) : filteredBuildings.length === 0 ? (
         <div className="rounded-2xl bg-slate-50 border border-slate-200/80 p-7 text-center space-y-2">
           <p className="font-heading text-sm font-bold text-slate-800">
-            ไม่พบอาคารหรือแผนกที่ค้นหา
+            {t(
+              "ไม่พบอาคารหรือแผนกที่ค้นหา",
+              "No matching buildings or departments found"
+            )}
           </p>
           <p className="text-xs text-slate-500">
-            ลองล้างคำค้นหาหรือเลือกดูอาคารทั้งหมด
+            {t(
+              "ลองล้างคำค้นหาหรือเลือกดูอาคารทั้งหมด",
+              "Try clearing your search or view all buildings"
+            )}
           </p>
           {(searchInput.trim() || appliedQuery || activeFilter !== "all") && (
             <button
@@ -1373,7 +1621,7 @@ export default function HomePage() {
               }}
               className="mt-2 h-9 px-4 rounded-full bg-teal-50 text-[#0F766E] text-xs font-bold cursor-pointer"
             >
-              แสดงทั้งหมด
+              {t("แสดงทั้งหมด", "Show All")}
             </button>
           )}
         </div>
@@ -1407,19 +1655,20 @@ export default function HomePage() {
           <CheckCircle2 className="w-5 h-5 text-[#047857] shrink-0" />
           <div className="min-w-0">
             <p className="font-heading text-sm font-bold text-[#047857] truncate">
-              ถึงจุดหมายแล้ว: {targetBuilding.name}
+              {t("ถึงจุดหมายแล้ว", "Arrived")}: {getBuildingName(targetBuilding, lang)}
             </p>
             <p className="text-xs text-teal-900/80">
-              ระยะห่าง {Math.max(0, Math.round(distanceToTargetMeters ?? 0))} ม.
+              {t("ระยะห่าง", "Distance")}{" "}
+              {formatDistance(distanceToTargetMeters ?? 0, lang)}
             </p>
           </div>
         </div>
         <button
           type="button"
           onClick={() => setShowArrivalModal(true)}
-          className="h-9 px-3 rounded-xl bg-[#047857] hover:bg-emerald-800 text-white text-xs font-bold shrink-0 cursor-pointer"
+          className="h-9 px-3 rounded-xl bg-[#047857] hover:bg-emerald-800 text-white text-xs font-bold shrink-0 cursor-pointer whitespace-nowrap"
         >
-          ข้อมูลตึก
+          {t("ข้อมูลตึก", "Building Info")}
         </button>
       </div>
     ) : null;
@@ -1456,12 +1705,18 @@ export default function HomePage() {
 
   const hasLeftPanelOpen = !isNavigating && panelView !== "none";
 
+  const mapBuildings = useMemo(
+    () => (allBuildings.length > 0 ? allBuildings : buildings),
+    [allBuildings, buildings]
+  );
+
   const sharedMapProps = {
     mapViewMode,
     onChangeMapViewMode: setMapViewMode,
-    buildings: allBuildings.length > 0 ? allBuildings : buildings,
+    buildings: mapBuildings,
     categories,
     previewVersionId,
+    liveControllerRef: mapControllerRef,
     displayOriginCoords,
     rawOriginCoords,
     userHeadingDeg,
@@ -1500,21 +1755,25 @@ export default function HomePage() {
     onResetMockWalk: handleResetMockWalk,
   };
 
-  const activeMapElement =
-    mapViewMode === "3d" ? (
-      <Public3DMap {...sharedMapProps} />
-    ) : (
-      <PublicNavigationMap {...sharedMapProps} />
-    );
+  // Unified single MapLibre GL instance handles 3D, Satellite, and 2D Road without ever unmounting
+  const activeMapElement = <Public3DMap {...sharedMapProps} />;
 
   const activePanelTitle =
     panelView === "route"
-      ? targetBuilding?.name || "เส้นทางเดิน"
+      ? targetBuilding
+        ? getBuildingName(targetBuilding, lang)
+        : t("เส้นทางเดิน", "Walking Route")
       : panelView === "services"
-        ? "จุดบริการ"
+        ? t("จุดบริการ", "Service Points")
         : searchInput.trim()
-          ? `ผลการค้นหา "${searchInput.trim()}"`
-          : `อาคารทั้งหมด (${filteredBuildings.length})`;
+          ? t(
+              `ผลการค้นหา "${searchInput.trim()}"`,
+              `Results for "${searchInput.trim()}"`
+            )
+          : t(
+              `อาคารทั้งหมด (${filteredBuildings.length})`,
+              `All Buildings (${filteredBuildings.length})`
+            );
 
   const activePanelBody = (
     <>
@@ -1556,10 +1815,10 @@ export default function HomePage() {
         <div className="flex items-center justify-between gap-2.5">
           <div className="min-w-0 flex-1">
             <div className="font-heading text-[15px] font-bold text-[#0F172A] truncate">
-              {detailBuilding.name}
+              {getBuildingName(detailBuilding, lang)}
             </div>
             <p className="text-[11.5px] text-slate-500 truncate">
-              ลากขึ้นเพื่อดูรูปภาพและแผนก
+              {t("ลากขึ้นเพื่อดูรูปภาพและแผนก", "Swipe up for photos & departments")}
             </p>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
@@ -1569,12 +1828,12 @@ export default function HomePage() {
               className="h-9 px-3.5 rounded-full bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-sm cursor-pointer whitespace-nowrap"
             >
               <Navigation className="w-3.5 h-3.5" />
-              <span>ดูเส้นทาง</span>
+              <span>{t("ดูเส้นทาง", "Directions")}</span>
             </button>
             <button
               type="button"
               onClick={handleClosePanel}
-              aria-label="ปิดรายละเอียดอาคาร"
+              aria-label={t("ปิดรายละเอียดอาคาร", "Close building details")}
               className="w-9 h-9 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center cursor-pointer"
             >
               <X className="w-4 h-4" />
@@ -1586,18 +1845,22 @@ export default function HomePage() {
       <div className="flex items-center justify-between gap-2.5">
         <div className="min-w-0 flex-1">
           <div className="font-heading text-[15px] font-bold text-[#0F172A] truncate">
-            {routeData?.target_building?.name || targetBuilding.name}
+            {getBuildingName(
+              routeData?.target_building || targetBuilding,
+              lang
+            )}
           </div>
-          <div className="text-xs font-medium text-slate-500 mt-0.5 tabular-nums">
+          <div className="text-xs font-medium text-slate-500 mt-0.5 tabular-nums truncate">
             {isLoadingRoute
-              ? "กำลังคำนวณเส้นทาง..."
+              ? t("กำลังคำนวณเส้นทาง...", "Calculating route...")
               : routeData
-                ? `${Math.max(1, Math.round(routeData.estimated_walk_min))} นาที · ${Math.round(
-                  routeData.total_distance_m
-                )} ม.`
+                ? `${formatMinutes(routeData.estimated_walk_min, lang)} · ${formatDistance(
+                    routeData.total_distance_m,
+                    lang
+                  )}`
                 : routeError
-                  ? "ไม่สามารถคำนวณเส้นทางได้"
-                  : "เลือกเส้นทาง"}
+                  ? t("ไม่สามารถคำนวณเส้นทางได้", "Unable to calculate route")
+                  : t("เลือกเส้นทาง", "Select route")}
           </div>
         </div>
 
@@ -1606,16 +1869,16 @@ export default function HomePage() {
             <button
               type="button"
               onClick={handleStartNavigation}
-              className="h-9 px-3.5 rounded-full bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-sm cursor-pointer"
+              className="h-9 px-3.5 rounded-full bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-sm cursor-pointer whitespace-nowrap"
             >
               <Navigation className="w-3.5 h-3.5" />
-              <span>เริ่มนำทาง</span>
+              <span>{t("เริ่มนำทาง", "Start")}</span>
             </button>
           )}
           <button
             type="button"
             onClick={handleClosePanel}
-            aria-label="ปิดเส้นทาง"
+            aria-label={t("ปิดเส้นทาง", "Close route")}
             className="w-9 h-9 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center cursor-pointer"
           >
             <X className="w-4 h-4" />
@@ -1628,16 +1891,16 @@ export default function HomePage() {
           <h2 className="font-heading text-[15px] font-bold text-[#0F172A] truncate">
             {activePanelTitle}
           </h2>
-          <p className="text-[11.5px] text-slate-500">
+          <p className="text-[11.5px] text-slate-500 truncate">
             {sheetDetent === "peek"
-              ? "ลากขึ้นเพื่อดูรายการ"
-              : "แตะที่รายการเพื่อดูเส้นทาง"}
+              ? t("ลากขึ้นเพื่อดูรายการ", "Swipe up to view list")
+              : t("แตะที่รายการเพื่อดูเส้นทาง", "Tap an item for directions")}
           </p>
         </div>
         <button
           type="button"
           onClick={handleClosePanel}
-          aria-label="ปิดแผง"
+          aria-label={t("ปิดแผง", "Close panel")}
           className="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center shrink-0 cursor-pointer"
         >
           <X className="w-4 h-4" />
@@ -1647,10 +1910,10 @@ export default function HomePage() {
       <div className="flex items-center justify-between gap-2">
         <div className="min-w-0">
           <div className="font-heading text-[15px] font-bold text-[#0F172A] truncate">
-            โรงพยาบาลสกลนคร
+            {t("โรงพยาบาลสกลนคร", "Sakon Nakhon Hospital")}
           </div>
           <p className="text-[11.5px] text-slate-500 truncate">
-            แตะตึกบนแผนที่ หรือลากขึ้น
+            {t("แตะตึกบนแผนที่ หรือลากขึ้น", "Tap a building on the map or swipe up")}
           </p>
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
@@ -1660,10 +1923,10 @@ export default function HomePage() {
               setPanelView("buildings");
               setSheetDetent("half");
             }}
-            className="h-9 px-3 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+            className="h-9 px-3 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
           >
             <Building2 className="w-3.5 h-3.5 text-[#0F766E]" />
-            <span>ตึกทั้งหมด</span>
+            <span>{t("ตึกทั้งหมด", "Buildings")}</span>
           </button>
           <button
             type="button"
@@ -1671,10 +1934,10 @@ export default function HomePage() {
               setPanelView("services");
               setSheetDetent("half");
             }}
-            className="h-9 px-3 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+            className="h-9 px-3 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
           >
             <Headphones className="w-3.5 h-3.5 text-[#0F766E]" />
-            <span>จุดบริการ</span>
+            <span>{t("จุดบริการ", "Services")}</span>
           </button>
         </div>
       </div>
@@ -1687,17 +1950,20 @@ export default function HomePage() {
 
       {/* ================= LAYER 1: FLOATING SEARCH BAR + QUICK POI CHIPS ================= */}
       {!isNavigating && (
-        <div className="fixed top-3 left-3 right-3 md:top-3.5 md:left-4 md:right-20 z-[510] pointer-events-none space-y-2">
+        <div className="fixed top-3 left-3 right-3 md:top-3.5 md:left-4 md:right-[124px] z-[510] pointer-events-none space-y-2">
           {previewVersionId && (
             <div className="pointer-events-auto max-w-[380px] rounded-xl bg-amber-500 text-white px-3.5 py-2 flex items-center justify-between gap-2 text-xs font-bold shadow-md">
               <span className="truncate">
-                ตัวอย่างแผนที่ฉบับร่าง (#{previewVersionId})
+                {t(
+                  `ตัวอย่างแผนที่ฉบับร่าง (#${previewVersionId})`,
+                  `Draft Map Preview (#${previewVersionId})`
+                )}
               </span>
               <a
                 href="/"
                 className="shrink-0 px-2.5 py-1 rounded-lg bg-white/20 hover:bg-white/30 text-white text-[11px]"
               >
-                หน้าจริง
+                {t("หน้าจริง", "Live Map")}
               </a>
             </div>
           )}
@@ -1723,9 +1989,9 @@ export default function HomePage() {
             onBrandClick={handleClosePanel}
           />
 
-          {/* Compact Floating Hospital Announcement (clears right map control stack on mobile) */}
+          {/* Compact Floating Hospital Announcement / Reopen Pill (pointer-events-none wrapper so map beside pill stays draggable) */}
           {panelView === "none" && announcements.length > 0 && (
-            <div className="pointer-events-auto max-w-[380px] pr-12 md:pr-0">
+            <div className="pointer-events-none max-w-[380px] pr-12 md:pr-0">
               <AnnouncementBanner announcements={announcements} floating compact />
             </div>
           )}
@@ -1744,8 +2010,8 @@ export default function HomePage() {
                     <button
                       type="button"
                       onClick={() => setPanelView("buildings")}
-                      title="กลับไปรายชื่ออาคาร"
-                      aria-label="กลับไปรายชื่ออาคาร"
+                      title={t("กลับไปรายชื่ออาคาร", "Back to buildings list")}
+                      aria-label={t("กลับไปรายชื่ออาคาร", "Back to buildings list")}
                       className="w-7 h-7 rounded-full hover:bg-slate-100 text-slate-600 flex items-center justify-center shrink-0 cursor-pointer"
                     >
                       <ChevronLeft className="w-4 h-4" />
@@ -1758,8 +2024,8 @@ export default function HomePage() {
                 <button
                   type="button"
                   onClick={handleClosePanel}
-                  aria-label="ปิดแผงข้อมูล"
-                  title="ปิด"
+                  aria-label={t("ปิดแผงข้อมูล", "Close panel")}
+                  title={t("ปิด", "Close")}
                   className="w-7 h-7 rounded-full hover:bg-slate-100 text-slate-500 hover:text-slate-800 flex items-center justify-center shrink-0 cursor-pointer"
                 >
                   <X className="w-4 h-4" />

@@ -1,4 +1,10 @@
 import type { Department, MapNode } from "./api";
+import {
+  getBuildingName,
+  getBuildingSearchAliases,
+  translateKeywordList,
+  translateText,
+} from "./hospitalTranslations";
 
 export interface SearchSuggestion {
   id: string;
@@ -165,6 +171,21 @@ function scoreTermMatch(rawQuery: string, normQuery: string, candidate: string):
 }
 
 /**
+ * Scores English/Thai aliases. Very short queries ("ER", "OR", "OPD") only match whole
+ * words or word prefixes so "er" doesn't hit every "Center" / "Heart".
+ */
+function scoreAliasMatch(rawQuery: string, normQuery: string, alias: string): number {
+  if (normQuery.length > 3) return scoreTermMatch(rawQuery, normQuery, alias);
+  const normAlias = normalizeSearchText(alias);
+  if (!normAlias) return 0;
+  if (normAlias === normQuery) return 100;
+  const tokens = normAlias.split(" ").filter(Boolean);
+  if (tokens.some((t) => t === normQuery)) return 94;
+  if (tokens.some((t) => t.startsWith(normQuery))) return 84;
+  return 0;
+}
+
+/**
  * Ranks all hospital buildings against the current search query using exact, partial,
  * tone-insensitive Thai, floor-line, and fuzzy near-match scoring.
  */
@@ -186,6 +207,16 @@ export function rankBuildingsByQuery(
     let matchedHint: string | undefined;
     let matchedRoom: string | undefined;
     let matchedFloor: string | undefined;
+
+    // Bilingual aliases (English building name, ER / OPD / Lab / Romyen ...) so users can
+    // search in Thai or English regardless of the active UI language
+    const aliases = getBuildingSearchAliases(building);
+    for (const alias of aliases) {
+      const s = scoreAliasMatch(rawQuery, normQuery, alias);
+      if (s > bestScore) {
+        bestScore = s;
+      }
+    }
 
     // Check structured departments attached from /api/buildings
     const depts = building.departments || [];
@@ -273,7 +304,7 @@ export function rankBuildingsByQuery(
     const combinedScore = scoreTermMatch(
       rawQuery,
       normQuery,
-      `${building.name} ${building.keywords} ${building.indoor_guide} ${deptCombinedText}`
+      `${building.name} ${building.keywords} ${building.indoor_guide} ${deptCombinedText}${normQuery.length > 3 ? ` ${aliases.join(" ")}` : ""}`
     );
     if (combinedScore > bestScore) {
       bestScore = combinedScore;
@@ -305,12 +336,14 @@ export function rankBuildingsByQuery(
 export function buildSearchSuggestions(
   buildings: MapNode[],
   query: string,
-  limit = 6
+  limit = 6,
+  lang: "th" | "en" = "th"
 ): SearchSuggestion[] {
   const rawQuery = query.toLowerCase().trim();
   const normQuery = normalizeSearchText(query);
   if (!normQuery) return [];
 
+  const isEn = lang === "en";
   const suggestions: SearchSuggestion[] = [];
   const seenBuildingIds = new Set<number>();
 
@@ -321,29 +354,39 @@ export function buildSearchSuggestions(
     if (seenBuildingIds.has(b.id)) continue;
     seenBuildingIds.add(b.id);
 
-    const nameScore = scoreTermMatch(rawQuery, normQuery, b.name);
+    const displayName = getBuildingName(b, lang);
+    const nameScore = Math.max(
+      scoreTermMatch(rawQuery, normQuery, b.name),
+      scoreTermMatch(rawQuery, normQuery, getBuildingName(b, "en"))
+    );
+    const hint = item.matchedHint ? translateText(item.matchedHint, lang) : undefined;
+    const room = item.matchedRoom ? translateText(item.matchedRoom, lang) : undefined;
+    const kwList = isEn
+      ? translateKeywordList(b.keywords, lang)
+      : b.keywords || "";
     let matchType: SearchSuggestion["matchType"] = "fuzzy";
-    let primaryText = b.name;
-    let secondaryText = item.matchedHint || b.keywords.split(",")[0]?.trim() || "";
+    let primaryText = displayName;
+    let secondaryText = hint || kwList.split(",")[0]?.trim() || "";
 
-    if (item.matchedRoom && nameScore < 85) {
+    if (room && nameScore < 85) {
       matchType = "floor";
-      primaryText = item.matchedRoom;
-      secondaryText = b.name;
+      primaryText = room;
+      secondaryText = displayName;
     } else if (nameScore >= 70) {
       matchType = "building";
-      primaryText = b.name;
-      secondaryText = item.matchedHint
-        ? `ตรงกับ: ${item.matchedHint}`
-        : (b.keywords || "").split(",").slice(0, 3).join(", ");
-    } else if (item.matchedHint) {
-      matchType = item.matchedHint.includes("ชั้น") ? "floor" : "keyword";
-      primaryText = item.matchedHint;
-      secondaryText = b.name;
+      primaryText = displayName;
+      secondaryText = hint
+        ? `${isEn ? "Matches" : "ตรงกับ"}: ${hint}`
+        : kwList.split(",").slice(0, 3).map((s) => s.trim()).join(", ");
+    } else if (hint) {
+      matchType =
+        item.matchedHint?.includes("ชั้น") || /floor/i.test(hint) ? "floor" : "keyword";
+      primaryText = hint;
+      secondaryText = displayName;
     } else {
       matchType = "fuzzy";
-      primaryText = b.name;
-      secondaryText = "คำใกล้เคียงที่พบในระบบ";
+      primaryText = displayName;
+      secondaryText = isEn ? "Similar match found" : "คำใกล้เคียงที่พบในระบบ";
     }
 
     suggestions.push({

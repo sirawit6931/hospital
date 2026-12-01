@@ -124,11 +124,20 @@ export interface CustomMapElement {
   polygon_ring?: [number, number][];
 }
 
+export interface WalkwayLineOverride {
+  id: string;
+  name: string;
+  width_m?: number;
+  coordinates: [number, number][]; // [lng, lat] pairs
+}
+
 export interface Map3DOverridesPayload {
   overrides: Record<string, Building3DOverride>;
   custom_parts: Custom3DPart[];
   custom_elements?: CustomMapElement[];
   hidden_element_ids?: string[];
+  walkway_lines?: WalkwayLineOverride[];
+  hidden_walkway_line_ids?: string[];
 }
 
 export const EMPTY_MAP_3D_OVERRIDES: Map3DOverridesPayload = {
@@ -136,6 +145,8 @@ export const EMPTY_MAP_3D_OVERRIDES: Map3DOverridesPayload = {
   custom_parts: [],
   custom_elements: [],
   hidden_element_ids: [],
+  walkway_lines: [],
+  hidden_walkway_line_ids: [],
 };
 
 export const WALL_MAP_COLOR_PRESETS: { label: string; color: string }[] = [
@@ -731,6 +742,70 @@ export function apply3DOverrides(
     }
   }
 
+  // Merge edited & newly drawn orange covered walkway lines (and filter deleted ones)
+  const hiddenWalkwayIds = new Set(payload.hidden_walkway_line_ids || []);
+  const walkwayOverridesById = new Map<string, WalkwayLineOverride>();
+  for (const wl of payload.walkway_lines || []) {
+    if (wl && wl.id && Array.isArray(wl.coordinates) && wl.coordinates.length >= 2) {
+      walkwayOverridesById.set(wl.id, wl);
+    }
+  }
+  const seenWalkwayIds = new Set<string>();
+  const mergedWalkwayLines: GeoJSONLineFeature<{
+    id: string;
+    name: string;
+    width_m?: number;
+  }>[] = [];
+
+  for (const feat of dataset.covered_walkway_lines?.features || []) {
+    const id = feat.properties.id;
+    if (hiddenWalkwayIds.has(id)) continue;
+    const ov = walkwayOverridesById.get(id);
+    if (ov) {
+      seenWalkwayIds.add(id);
+      mergedWalkwayLines.push({
+        type: "Feature",
+        properties: {
+          id: ov.id,
+          name: ov.name || feat.properties.name,
+          width_m: ov.width_m ?? 4,
+        },
+        geometry: {
+          type: "LineString",
+          coordinates: ov.coordinates.map(([lng, lat]) => [lng, lat]),
+        },
+      });
+    } else {
+      seenWalkwayIds.add(id);
+      mergedWalkwayLines.push(feat);
+    }
+  }
+
+  for (const wl of payload.walkway_lines || []) {
+    if (
+      !wl ||
+      !wl.id ||
+      seenWalkwayIds.has(wl.id) ||
+      hiddenWalkwayIds.has(wl.id) ||
+      !Array.isArray(wl.coordinates) ||
+      wl.coordinates.length < 2
+    ) {
+      continue;
+    }
+    mergedWalkwayLines.push({
+      type: "Feature",
+      properties: {
+        id: wl.id,
+        name: wl.name || "ทางเชื่อมมีหลังคา",
+        width_m: wl.width_m ?? 4,
+      },
+      geometry: {
+        type: "LineString",
+        coordinates: wl.coordinates.map(([lng, lat]) => [lng, lat]),
+      },
+    });
+  }
+
   return {
     ...dataset,
     buildings: {
@@ -741,6 +816,10 @@ export function apply3DOverrides(
     greens: { type: "FeatureCollection", features: greenFeatures },
     water: { type: "FeatureCollection", features: waterFeatures },
     walkways: { type: "FeatureCollection", features: walkwayFeatures },
+    covered_walkway_lines: {
+      type: "FeatureCollection",
+      features: mergedWalkwayLines,
+    },
     trees: { type: "FeatureCollection", features: treeFeatures },
     entrances: { type: "FeatureCollection", features: entranceFeatures },
   };

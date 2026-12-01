@@ -10,13 +10,17 @@ import {
   X,
 } from "lucide-react";
 import type { Announcement } from "@/lib/api";
+import { useLanguage } from "@/contexts/LanguageContext";
+import { getAnnouncementText } from "@/lib/hospitalTranslations";
 
 const DISMISSED_STORAGE_KEY = "sakon_nav_dismissed_announcements_v1";
+const SEEN_STORAGE_KEY = "sakon_nav_seen_announcements_v1";
 
-function loadDismissedIds(): Set<number> {
+function loadIdSet(storage: "session" | "local", key: string): Set<number> {
   if (typeof window === "undefined") return new Set();
   try {
-    const raw = window.sessionStorage.getItem(DISMISSED_STORAGE_KEY);
+    const store = storage === "local" ? window.localStorage : window.sessionStorage;
+    const raw = store.getItem(key);
     if (!raw) return new Set();
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return new Set();
@@ -28,13 +32,11 @@ function loadDismissedIds(): Set<number> {
   }
 }
 
-function saveDismissedIds(ids: Set<number>) {
+function saveIdSet(storage: "session" | "local", key: string, ids: Set<number>) {
   if (typeof window === "undefined") return;
   try {
-    window.sessionStorage.setItem(
-      DISMISSED_STORAGE_KEY,
-      JSON.stringify(Array.from(ids))
-    );
+    const store = storage === "local" ? window.localStorage : window.sessionStorage;
+    store.setItem(key, JSON.stringify(Array.from(ids)));
   } catch {
     // Ignore storage quota errors in private browsing
   }
@@ -59,23 +61,81 @@ export default function AnnouncementBanner({
   compact = false,
   floating = false,
 }: AnnouncementBannerProps) {
+  const { lang, t } = useLanguage();
   const [dismissedIds, setDismissedIds] = useState<Set<number>>(() =>
-    loadDismissedIds()
+    loadIdSet("session", DISMISSED_STORAGE_KEY)
+  );
+  const [seenIds, setSeenIds] = useState<Set<number>>(() =>
+    loadIdSet("local", SEEN_STORAGE_KEY)
   );
   const [currentIdx, setCurrentIdx] = useState(0);
 
   useEffect(() => {
-    setDismissedIds(loadDismissedIds());
+    setDismissedIds(loadIdSet("session", DISMISSED_STORAGE_KEY));
+    setSeenIds(loadIdSet("local", SEEN_STORAGE_KEY));
   }, []);
 
-  const visible = announcements.filter(
-    (a) => isAnnouncementActiveNow(a) && !dismissedIds.has(a.id)
+  const activeList = announcements.filter((a) => isAnnouncementActiveNow(a));
+  const visible = activeList.filter((a) => !dismissedIds.has(a.id));
+  const safeIdx = visible.length > 0 ? currentIdx % visible.length : 0;
+  const active = visible.length > 0 ? visible[safeIdx] : null;
+  const activeId = active?.id ?? null;
+
+  // Mark currently displayed announcement as seen/read automatically
+  useEffect(() => {
+    if (activeId === null) return;
+    setSeenIds((prev) => {
+      if (prev.has(activeId)) return prev;
+      const next = new Set(prev);
+      next.add(activeId);
+      saveIdSet("local", SEEN_STORAGE_KEY, next);
+      return next;
+    });
+  }, [activeId]);
+
+  if (activeList.length === 0) return null;
+
+  const hasUnread = activeList.some((a) => !seenIds.has(a.id));
+
+  const handleReopen = () => {
+    const empty = new Set<number>();
+    setDismissedIds(empty);
+    saveIdSet("session", DISMISSED_STORAGE_KEY, empty);
+    // Open directly to the first unread announcement (if any), else index 0
+    const firstUnreadIdx = activeList.findIndex((a) => !seenIds.has(a.id));
+    setCurrentIdx(firstUnreadIdx >= 0 ? firstUnreadIdx : 0);
+  };
+
+  if (visible.length === 0 || !active) {
+    if (!floating) return null;
+    return (
+      <button
+        type="button"
+        onClick={handleReopen}
+        aria-label={t("เปิดดูประกาศโรงพยาบาล", "Show hospital announcements")}
+        title={t("คลิกเพื่อดูประกาศโรงพยาบาล", "Click to view hospital announcements")}
+        className="pointer-events-auto relative h-9 px-3.5 rounded-full bg-white/95 hover:bg-white border border-black/[0.08] shadow-[0_2px_10px_rgba(15,23,42,0.10)] text-xs font-bold text-[#0F172A] hover:text-[#0F766E] inline-flex items-center gap-2 transition-colors cursor-pointer"
+      >
+        <Megaphone
+          className={`w-3.5 h-3.5 shrink-0 ${
+            hasUnread ? "text-[#BE123C]" : "text-[#0F766E]"
+          }`}
+        />
+        <span>{t("ประกาศ", "Notices")}</span>
+        {hasUnread && (
+          <span
+            aria-label={t("มีประกาศที่ยังไม่ได้อ่าน", "Unread announcements")}
+            className="w-2.5 h-2.5 rounded-full bg-[#DC2626] ring-2 ring-rose-100 shrink-0"
+          />
+        )}
+      </button>
+    );
+  }
+
+  const { title: activeTitle, message: activeMessage } = getAnnouncementText(
+    active,
+    lang
   );
-
-  if (visible.length === 0) return null;
-
-  const safeIdx = currentIdx % visible.length;
-  const active = visible[safeIdx];
   const level = (active.level || "info").toLowerCase();
 
   const palette =
@@ -112,7 +172,7 @@ export default function AnnouncementBanner({
       for (const item of visible) {
         next.add(item.id);
       }
-      saveDismissedIds(next);
+      saveIdSet("session", DISMISSED_STORAGE_KEY, next);
       return next;
     });
     setCurrentIdx(0);
@@ -124,7 +184,7 @@ export default function AnnouncementBanner({
       aria-live="polite"
       className={
         floating
-          ? "rounded-2xl bg-white/94 backdrop-blur-xl border border-black/[0.08] shadow-[0_4px_18px_rgba(15,23,42,0.10)] px-3 py-2.5 text-[#0F172A]"
+          ? "pointer-events-auto rounded-2xl bg-white/94 backdrop-blur-xl border border-black/[0.08] shadow-[0_4px_18px_rgba(15,23,42,0.10)] px-3 py-2.5 text-[#0F172A]"
           : `shrink-0 border-b ${palette.wrap} ${
               compact ? "px-3 py-2" : "px-4 py-2.5"
             }`
@@ -140,7 +200,7 @@ export default function AnnouncementBanner({
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2 flex-wrap">
             <p className="font-heading text-xs sm:text-[13px] font-bold leading-snug">
-              {active.title}
+              {activeTitle}
             </p>
             {visible.length > 1 && (
               <span
@@ -150,9 +210,9 @@ export default function AnnouncementBanner({
               </span>
             )}
           </div>
-          {active.message && (
+          {activeMessage && (
             <p className="text-xs opacity-90 leading-relaxed mt-0.5">
-              {active.message}
+              {activeMessage}
             </p>
           )}
         </div>
@@ -167,7 +227,7 @@ export default function AnnouncementBanner({
                     (prev) => (prev - 1 + visible.length) % visible.length
                   )
                 }
-                aria-label="ประกาศก่อนหน้า"
+                aria-label={t("ประกาศก่อนหน้า", "Previous announcement")}
                 className={`w-7 h-7 rounded-lg flex items-center justify-center transition-colors cursor-pointer ${palette.btn}`}
               >
                 <ChevronLeft className="w-4 h-4" />
@@ -177,7 +237,7 @@ export default function AnnouncementBanner({
                 onClick={() =>
                   setCurrentIdx((prev) => (prev + 1) % visible.length)
                 }
-                aria-label="ประกาศถัดไป"
+                aria-label={t("ประกาศถัดไป", "Next announcement")}
                 className={`w-7 h-7 rounded-lg flex items-center justify-center transition-colors cursor-pointer ${palette.btn}`}
               >
                 <ChevronRight className="w-4 h-4" />
@@ -187,8 +247,8 @@ export default function AnnouncementBanner({
           <button
             type="button"
             onClick={handleDismiss}
-            aria-label="ปิดประกาศนี้ชั่วคราว"
-            title="ปิดประกาศนี้ชั่วคราว"
+            aria-label={t("ปิดประกาศนี้ชั่วคราว", "Dismiss announcement")}
+            title={t("ปิดประกาศนี้ชั่วคราว", "Dismiss announcement")}
             className={`w-7 h-7 rounded-lg flex items-center justify-center transition-colors cursor-pointer ${palette.btn}`}
           >
             <X className="w-4 h-4" />
