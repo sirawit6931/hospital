@@ -38,7 +38,9 @@ import {
 import {
   apply3DOverrides,
   bindMapNodesTo3DBuildings,
+  buildCameraOcclusionRay,
   pointInRing,
+  routeNearRing,
   type Building3DProps,
   type Map3DOverridesPayload,
   type MapViewMode,
@@ -81,6 +83,8 @@ interface Public3DMapProps {
   headingUpMode: boolean;
   locateTrigger: number;
   isSnappedToPath: boolean;
+  closestPointOnPath?: [number, number] | null;
+  offPathDistanceM?: number;
   isAutoRerouting: boolean;
   distanceToTargetMeters: number | null;
   focusedNode: MapNode | null;
@@ -114,6 +118,8 @@ interface Public3DMapProps {
 const DEFAULT_3D_CENTER: [number, number] = [104.1581, 17.1633]; // [lng, lat]
 const DEFAULT_3D_ZOOM = 15.5;
 const DEFAULT_3D_PITCH = 50;
+const DEFAULT_NAV_PITCH = 46;
+const DEFAULT_NAV_ZOOM = 18.7;
 const CUBIC_EASE_OUT = (t: number) => 1 - Math.pow(1 - t, 3);
 const DEFAULT_3D_BEARING = -18;
 
@@ -226,6 +232,8 @@ function Public3DMap({
   headingUpMode,
   locateTrigger,
   isSnappedToPath,
+  closestPointOnPath = null,
+  offPathDistanceM = 0,
   isAutoRerouting,
   distanceToTargetMeters,
   focusedNode,
@@ -374,6 +382,17 @@ function Public3DMap({
       hoveredIdRef.current = null;
       mapRef.current.getCanvas().style.cursor = "";
     }
+    if (mapRef.current && mapRef.current.getLayer("buildings-3d")) {
+      try {
+        mapRef.current.setPaintProperty(
+          "buildings-3d",
+          "fill-extrusion-opacity",
+          isNavigating ? 0.72 : 0.94
+        );
+      } catch {
+        // ignore if style not yet ready
+      }
+    }
   }, [isNavigating]);
 
   // Imperative 60fps pose & camera controller (bypasses React state completely during Active Navigation / Simulation)
@@ -412,9 +431,9 @@ function Public3DMap({
             map.jumpTo({
               center: [coords[1], coords[0]],
               bearing: smoothBearing,
-              pitch: 60,
-              zoom: Math.max(map.getZoom(), 19.0),
-              padding: { top: 150, bottom: 130, left: 20, right: 20 },
+              pitch: DEFAULT_NAV_PITCH,
+              zoom: Math.max(map.getZoom(), DEFAULT_NAV_ZOOM),
+              padding: { top: 145, bottom: 135, left: 20, right: 20 },
             });
           } else {
             const now = performance.now();
@@ -423,9 +442,9 @@ function Public3DMap({
               map.easeTo({
                 center: [coords[1], coords[0]],
                 bearing: headingDeg,
-                pitch: 60,
-                zoom: Math.max(map.getZoom(), 19.0),
-                padding: { top: 150, bottom: 130, left: 20, right: 20 },
+                pitch: DEFAULT_NAV_PITCH,
+                zoom: Math.max(map.getZoom(), DEFAULT_NAV_ZOOM),
+                padding: { top: 145, bottom: 135, left: 20, right: 20 },
                 duration: 280,
                 essential: true,
               });
@@ -497,7 +516,7 @@ function Public3DMap({
     return apply3DOverrides(dataset, overrides3D);
   }, [dataset, overrides3D]);
 
-  // Bind PostgreSQL map_nodes, and make buildings translucent along route (decoupled from live GPS coords to prevent 3D re-tessellation & flicker!)
+  // Bind PostgreSQL map_nodes, and make buildings translucent along route corridor during Active Navigation
   const boundBuildings = useMemo(() => {
     if (!effectiveDataset) return null;
     return bindMapNodesTo3DBuildings(
@@ -507,7 +526,8 @@ function Public3DMap({
       routeData?.path ?? null,
       forceTranslucent,
       null,
-      null
+      null,
+      { isNavigating, corridorBufferM: 13 }
     );
   }, [
     effectiveDataset,
@@ -515,6 +535,7 @@ function Public3DMap({
     targetBuilding?.id,
     routeData?.path,
     forceTranslucent,
+    isNavigating,
   ]);
 
   useEffect(() => {
@@ -642,6 +663,7 @@ function Public3DMap({
           },
           route: { type: "geojson", data: EMPTY_FC },
           routePassed: { type: "geojson", data: EMPTY_FC },
+          connector: { type: "geojson", data: EMPTY_FC },
           tether: { type: "geojson", data: EMPTY_FC },
           userAccuracy: { type: "geojson", data: EMPTY_FC },
         },
@@ -1029,8 +1051,60 @@ function Public3DMap({
               ],
               "fill-extrusion-height": ["coalesce", ["get", "height"], 12],
               "fill-extrusion-base": ["coalesce", ["get", "base_height"], 0],
-              "fill-extrusion-opacity": 0.28,
+              "fill-extrusion-opacity": 0.24,
               "fill-extrusion-vertical-gradient": true,
+            },
+          },
+          // X-Ray Route Overlay (renders above 3D buildings so walking path stays readable even behind building corners)
+          {
+            id: "route-xray-line",
+            type: "line",
+            source: "route",
+            filter: ["==", ["geometry-type"], "LineString"],
+            layout: { "line-cap": "round", "line-join": "round" },
+            paint: {
+              "line-color": "#38BDF8",
+              "line-width": 3.5,
+              "line-opacity": 0.72,
+              "line-dasharray": [2.2, 1.8],
+            },
+          },
+          // Off-Path Dashed Connector (guides user from actual GPS position to the closest snapped point on custom walkway)
+          {
+            id: "offpath-connector-casing",
+            type: "line",
+            source: "connector",
+            filter: ["==", ["geometry-type"], "LineString"],
+            layout: { "line-cap": "round", "line-join": "round" },
+            paint: {
+              "line-color": "#FFFFFF",
+              "line-width": 7.5,
+              "line-opacity": 0.9,
+            },
+          },
+          {
+            id: "offpath-connector-line",
+            type: "line",
+            source: "connector",
+            filter: ["==", ["geometry-type"], "LineString"],
+            layout: { "line-cap": "round", "line-join": "round" },
+            paint: {
+              "line-color": "#0F766E",
+              "line-width": 4,
+              "line-opacity": 0.95,
+              "line-dasharray": [1.8, 1.8],
+            },
+          },
+          {
+            id: "offpath-connector-entry",
+            type: "circle",
+            source: "connector",
+            filter: ["==", ["geometry-type"], "Point"],
+            paint: {
+              "circle-radius": 6,
+              "circle-color": "#0EA5E9",
+              "circle-stroke-width": 2.5,
+              "circle-stroke-color": "#FFFFFF",
             },
           },
           // === MAPLIBRE SYMBOL LAYERS (Collision-avoided Thai Labels with white halo & minzoom tiers) ===
@@ -1457,19 +1531,29 @@ function Public3DMap({
     } as unknown as GeoJSON.FeatureCollection);
   }, [boundBuildings, buildingById, lang, mapReady, translationVersion]);
 
-  // Rebuild building data only when the user enters/leaves a building.
+  // Rebuild building translucency ONLY when the user enters/leaves a building OR when a foreground building crosses the chase-camera sightline.
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady || !boundBuildings || !effectiveDataset) return;
+
+    const cameraRay = isNavigating
+      ? buildCameraOcclusionRay(displayOriginCoords, userHeadingDeg, 38)
+      : null;
 
     const insideIds = new Set<string>();
     const insideLinkedNodeIds = new Set<number>();
     for (const feature of boundBuildings.features) {
       const ring = feature.geometry.coordinates[0];
-      if (
-        ring &&
-        pointInRing(displayOriginCoords[1], displayOriginCoords[0], ring)
-      ) {
+      if (!ring || ring.length < 4) continue;
+      const userInside = pointInRing(
+        displayOriginCoords[1],
+        displayOriginCoords[0],
+        ring
+      );
+      const blocksCamera = Boolean(
+        cameraRay && routeNearRing(cameraRay, ring, 7)
+      );
+      if (userInside || blocksCamera) {
         insideIds.add(feature.properties.id);
         if (feature.properties.parent_id) {
           insideIds.add(feature.properties.parent_id);
@@ -1483,11 +1567,11 @@ function Public3DMap({
     const nextFeatureIds = new Set<string | number>();
     for (const feature of boundBuildings.features) {
       const { id, parent_id, linked_node_id } = feature.properties;
-      const isInside =
+      const isOccluding =
         insideIds.has(id) ||
         Boolean(parent_id && insideIds.has(parent_id)) ||
         (linked_node_id != null && insideLinkedNodeIds.has(linked_node_id));
-      if (isInside && feature.id !== undefined) {
+      if (isOccluding && feature.id !== undefined) {
         nextFeatureIds.add(feature.id);
       }
     }
@@ -1516,7 +1600,12 @@ function Public3DMap({
                 routeData?.path ?? null,
                 forceTranslucent,
                 null,
-                displayOriginCoords
+                displayOriginCoords,
+                {
+                  isNavigating,
+                  cameraRay,
+                  corridorBufferM: 13,
+                }
               )
             : boundBuildings;
         source.setData({
@@ -1534,9 +1623,11 @@ function Public3DMap({
     displayOriginCoords,
     effectiveDataset,
     forceTranslucent,
+    isNavigating,
     mapReady,
     routeData?.path,
     targetBuilding?.id,
+    userHeadingDeg,
   ]);
 
   // Sync static campus environment layers ONLY when dataset overrides or language changes (never on route/GPS moves)
@@ -1934,6 +2025,9 @@ function Public3DMap({
     const tetherSrc = map.getSource("tether") as
       | maplibregl.GeoJSONSource
       | undefined;
+    const connectorSrc = map.getSource("connector") as
+      | maplibregl.GeoJSONSource
+      | undefined;
 
     if (mockGpsEnabled && isSnappedToPath) {
       if (!rawGhostMarkerRef.current) {
@@ -1974,6 +2068,54 @@ function Public3DMap({
       rawGhostMarkerRef.current = null;
       tetherSrc?.setData(EMPTY_FC);
     }
+
+    // Off-Path Dashed Connector: when user stands away from the admin-drawn walkway (>= 6m),
+    // draw a crisp dashed line from actual user GPS -> closest snapped entry point on the custom route.
+    if (
+      connectorSrc &&
+      routeData &&
+      !isSimulatingWalk &&
+      !isMockWalking &&
+      selectedIndoorBuildingId === null
+    ) {
+      const liveTargetPoint =
+        offPathDistanceM >= 6 && closestPointOnPath
+          ? closestPointOnPath
+          : routeData.connector_path && routeData.connector_path.length >= 2 && offPathDistanceM >= 6
+          ? routeData.connector_path[1]
+          : null;
+
+      if (liveTargetPoint) {
+        connectorSrc.setData({
+          type: "FeatureCollection",
+          features: [
+            {
+              type: "Feature",
+              properties: {},
+              geometry: {
+                type: "LineString",
+                coordinates: [
+                  [rawOriginCoords[1], rawOriginCoords[0]],
+                  [liveTargetPoint[1], liveTargetPoint[0]],
+                ],
+              },
+            },
+            {
+              type: "Feature",
+              properties: {},
+              geometry: {
+                type: "Point",
+                coordinates: [liveTargetPoint[1], liveTargetPoint[0]],
+              },
+            },
+          ],
+        });
+      } else {
+        connectorSrc.setData(EMPTY_FC);
+      }
+    } else {
+      connectorSrc?.setData(EMPTY_FC);
+    }
   }, [
     displayOriginCoords,
     rawOriginCoords,
@@ -1981,6 +2123,12 @@ function Public3DMap({
     gpsStatus,
     gpsAccuracyMeters,
     isSnappedToPath,
+    closestPointOnPath,
+    offPathDistanceM,
+    routeData,
+    isSimulatingWalk,
+    isMockWalking,
+    selectedIndoorBuildingId,
     mockGpsEnabled,
     mapReady,
   ]);
@@ -2015,10 +2163,10 @@ function Public3DMap({
         : userHeadingDeg;
       map.easeTo({
         center: [displayOriginCoords[1], displayOriginCoords[0]],
-        zoom: 19.2,
-        pitch: 60,
+        zoom: DEFAULT_NAV_ZOOM,
+        pitch: DEFAULT_NAV_PITCH,
         bearing: navBearing,
-        padding: { top: 150, bottom: 130, left: 20, right: 20 },
+        padding: { top: 145, bottom: 135, left: 20, right: 20 },
         duration: 750,
         essential: true,
       });
@@ -2045,10 +2193,10 @@ function Public3DMap({
       : userHeadingDeg;
     map.easeTo({
       center: [displayOriginCoords[1], displayOriginCoords[0]],
-      zoom: 19.2,
-      pitch: 60,
+      zoom: DEFAULT_NAV_ZOOM,
+      pitch: DEFAULT_NAV_PITCH,
       bearing: navBearing,
-      padding: { top: 150, bottom: 130, left: 20, right: 20 },
+      padding: { top: 145, bottom: 135, left: 20, right: 20 },
       duration: 550,
       essential: true,
     });
@@ -2068,9 +2216,9 @@ function Public3DMap({
       map.easeTo({
         center: [displayOriginCoords[1], displayOriginCoords[0]],
         bearing: userHeadingDeg,
-        pitch: 60,
-        zoom: Math.max(map.getZoom(), 19.0),
-        padding: { top: 150, bottom: 130, left: 20, right: 20 },
+        pitch: DEFAULT_NAV_PITCH,
+        zoom: Math.max(map.getZoom(), DEFAULT_NAV_ZOOM),
+        padding: { top: 145, bottom: 135, left: 20, right: 20 },
         duration: 280,
         essential: true,
       });
@@ -2480,6 +2628,7 @@ function Public3DMap({
             lang
           )}
           navProgress={navProgress}
+          offPathDistanceM={offPathDistanceM}
           isAutoRerouting={isAutoRerouting}
           followUser={followUser}
           voiceEnabled={voiceEnabled}

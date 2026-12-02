@@ -7,6 +7,7 @@ import {
   CornerUpLeft,
   CornerUpRight,
   Flag,
+  Footprints,
   Loader2,
   LocateFixed,
   Pause,
@@ -32,6 +33,7 @@ interface ActiveNavigationOverlayProps {
   targetName: string;
   targetBuilding?: Pick<MapNode, "name" | "id"> | null;
   navProgress: ActiveNavigationProgress;
+  offPathDistanceM?: number;
   isAutoRerouting: boolean;
   followUser: boolean;
   voiceEnabled: boolean;
@@ -72,6 +74,7 @@ function ActiveNavigationOverlay({
   targetName,
   targetBuilding = null,
   navProgress,
+  offPathDistanceM = 0,
   isAutoRerouting,
   followUser,
   voiceEnabled,
@@ -155,6 +158,16 @@ function ActiveNavigationOverlay({
               <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-300 shrink-0" />
               <span className="truncate">
                 {t("กำลังคำนวณเส้นทางใหม่...", "Recalculating route...")}
+              </span>
+            </div>
+          ) : !hasArrived && !isSimulatingWalk && offPathDistanceM >= 8 ? (
+            <div className="bg-[#094D47] px-4 py-2 text-xs font-semibold text-sky-100 flex items-center gap-2 border-t border-white/10">
+              <Footprints className="w-3.5 h-3.5 text-sky-300 shrink-0" />
+              <span className="truncate">
+                {t(
+                  `เดินตามเส้นประเข้าสู่ทางเดินหลักอีก ${formatDistance(Math.round(offPathDistanceM), "th")}`,
+                  `Follow dashed line ${formatDistance(Math.round(offPathDistanceM), "en")} to join walkway`
+                )}
               </span>
             </div>
           ) : (

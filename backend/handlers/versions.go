@@ -35,6 +35,32 @@ type mapVersionMetaRequest struct {
 	KeepBuildingsOnly bool   `json:"keep_buildings_only"`
 }
 
+const liveVersionReadOnlyErrMsg = "ไม่สามารถแก้ไขเวอร์ชันที่ใช้งานจริง (LIVE) ได้ กรุณาคัดลอกเป็นฉบับร่าง (DRAFT) ก่อนแก้ไข"
+
+// isMapVersionLive checks whether the specified map version is currently LIVE (is_live = true).
+func isMapVersionLive(versionID uint) (bool, error) {
+	if versionID == 0 {
+		return false, nil
+	}
+	var v models.MapVersion
+	if err := config.DB.Select("id, is_live").First(&v, versionID).Error; err != nil {
+		return false, err
+	}
+	return v.IsLive, nil
+}
+
+// rejectIfVersionLive writes HTTP 403 Forbidden and returns true when attempting to mutate a LIVE map version.
+func rejectIfVersionLive(c *gin.Context, versionID uint) bool {
+	isLive, err := isMapVersionLive(versionID)
+	if err == nil && isLive {
+		c.JSON(http.StatusForbidden, gin.H{
+			"error": liveVersionReadOnlyErrMsg,
+		})
+		return true
+	}
+	return false
+}
+
 // ResolveLiveVersionID returns the ID of the currently live map version.
 func ResolveLiveVersionID() (uint, error) {
 	var live models.MapVersion
@@ -171,12 +197,13 @@ func CloneMapVersion(c *gin.Context) {
 			}
 			var newNodeID uint
 			if err := tx.Raw(`
-				INSERT INTO map_nodes (version_id, name, is_building, node_type, floor, building_node_id, building_code, badge_label, floor_range, service_status, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, geom)
-				VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ST_SetSRID(ST_MakePoint(?, ?), 4326))
+				INSERT INTO map_nodes (version_id, name, name_en, is_building, node_type, floor, building_node_id, building_code, badge_label, floor_range, service_status, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, geom)
+				VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ST_SetSRID(ST_MakePoint(?, ?), 4326))
 				RETURNING id
 			`,
 				createdVersion.ID,
 				n.Name,
+				n.NameEn,
 				n.IsBuilding,
 				n.NodeType,
 				n.Floor,
@@ -336,6 +363,10 @@ func UpdateMapVersion(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "ไม่พบเวอร์ชันแผนที่ที่ต้องการแก้ไข"})
 		return
 	}
+	if version.IsLive {
+		c.JSON(http.StatusForbidden, gin.H{"error": liveVersionReadOnlyErrMsg})
+		return
+	}
 
 	version.Name = name
 	version.Description = strings.TrimSpace(req.Description)
@@ -402,8 +433,8 @@ func DeleteMapVersion(c *gin.Context) {
 		return
 	}
 	if target.IsLive {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"error": "ไม่สามารถลบเวอร์ชันที่กำลังใช้งานจริง (Live) ได้ กรุณาสลับไปใช้เวอร์ชันอื่นก่อน",
+		c.JSON(http.StatusForbidden, gin.H{
+			"error": liveVersionReadOnlyErrMsg,
 		})
 		return
 	}
@@ -458,8 +489,8 @@ func ClearVersionPaths(c *gin.Context) {
 		return
 	}
 	if target.IsLive {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"error": "ไม่สามารถล้างเส้นทางบนเวอร์ชันใช้งานจริง (Live) โดยตรงได้ กรุณาคัดลอกเป็นฉบับร่างก่อน",
+		c.JSON(http.StatusForbidden, gin.H{
+			"error": liveVersionReadOnlyErrMsg,
 		})
 		return
 	}

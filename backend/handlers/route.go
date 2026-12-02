@@ -46,6 +46,57 @@ type RouteNodeSummary struct {
 	BuildingNodeID *uint   `json:"building_node_id"`
 }
 
+type SnappedStartInfo struct {
+	Lat               float64 `json:"lat"`
+	Lng               float64 `json:"lng"`
+	UserLat           float64 `json:"user_lat"`
+	UserLng           float64 `json:"user_lng"`
+	DistanceFromUserM float64 `json:"distance_from_user_m"`
+	EdgeID            uint    `json:"edge_id"`
+	IsOffPath         bool    `json:"is_off_path"`
+}
+
+// projectPointToSegmentMeters projects point (pLat, pLng) orthogonally onto segment A->B
+// using a local tangent-plane metric approximation around (pLat, pLng).
+func projectPointToSegmentMeters(
+	pLat, pLng, aLat, aLng, bLat, bLng float64,
+) (snapLat, snapLng, distFromUserM, distToAM, distToBM float64) {
+	const metersPerDegLat = 111320.0
+	metersPerDegLng := metersPerDegLat * math.Cos(pLat*math.Pi/180.0)
+	if metersPerDegLng < 1.0 {
+		metersPerDegLng = 1.0
+	}
+
+	ax := (aLng - pLng) * metersPerDegLng
+	ay := (aLat - pLat) * metersPerDegLat
+	bx := (bLng - pLng) * metersPerDegLng
+	by := (bLat - pLat) * metersPerDegLat
+
+	abx := bx - ax
+	aby := by - ay
+	lenSq := abx*abx + aby*aby
+
+	t := 0.0
+	if lenSq > 1e-9 {
+		t = ((-ax)*abx + (-ay)*aby) / lenSq
+		if t < 0 {
+			t = 0
+		} else if t > 1 {
+			t = 1
+		}
+	}
+
+	sx := ax + t*abx
+	sy := ay + t*aby
+
+	snapLat = aLat + t*(bLat-aLat)
+	snapLng = aLng + t*(bLng-aLng)
+	distFromUserM = math.Hypot(sx, sy)
+	distToAM = math.Hypot(sx-ax, sy-ay)
+	distToBM = math.Hypot(sx-bx, sy-by)
+	return
+}
+
 func makeUndirectedEdgeKey(a, b uint) [2]uint {
 	if a < b {
 		return [2]uint{a, b}
@@ -136,8 +187,17 @@ func GetRoute(c *gin.Context) {
 		connectedNodeIDs = append(connectedNodeIDs, id)
 	}
 
-	// 3. Resolve starting node: explicit start_node_id (e.g. from QR code) or nearest connected node via PostGIS.
+	// 3. Resolve starting point: explicit start_node_id (QR code) OR Point-to-Segment Snap-to-Graph from (lat, lng).
 	var startNode models.MapNode
+	var snappedStart *SnappedStartInfo
+	var connectorPath [][2]float64
+	var snappedEdge *models.MapEdge
+	var snapDistToStartM float64
+
+	var nodeIDs []uint
+	var totalDistance float64
+	var found bool
+
 	if startIDStr != "" {
 		startID64, err := strconv.ParseUint(startIDStr, 10, 64)
 		if err != nil || startID64 == 0 {
@@ -158,6 +218,7 @@ func GetRoute(c *gin.Context) {
 			})
 			return
 		}
+		nodeIDs, totalDistance, found = services.FindShortestPath(activeEdges, startNode.ID, targetNode.ID)
 	} else {
 		lat, err := strconv.ParseFloat(latStr, 64)
 		if err != nil || math.IsNaN(lat) || math.IsInf(lat, 0) {
@@ -182,40 +243,124 @@ func GetRoute(c *gin.Context) {
 			return
 		}
 
-		var nearestResult *gorm.DB
-		if len(connectedNodeIDs) > 0 {
-			nearestResult = config.DB.Raw(`
-				SELECT id, version_id, name, is_building, node_type, floor, building_node_id, keywords, indoor_guide, image_url, lat, lng, created_at
-				FROM map_nodes
-				WHERE version_id = ? AND id IN ?
-				ORDER BY geom <-> ST_SetSRID(ST_MakePoint(?, ?), 4326)
-				LIMIT 1
-			`, versionID, connectedNodeIDs, lng, lat).Scan(&startNode)
-		} else {
-			nearestResult = config.DB.Raw(`
-				SELECT id, version_id, name, is_building, node_type, floor, building_node_id, keywords, indoor_guide, image_url, lat, lng, created_at
-				FROM map_nodes
-				WHERE version_id = ?
-				ORDER BY geom <-> ST_SetSRID(ST_MakePoint(?, ?), 4326)
-				LIMIT 1
-			`, versionID, lng, lat).Scan(&startNode)
+		// Point-to-Segment Snap-to-Graph: project user GPS orthogonally onto the closest active custom edge
+		// so off-path users connect smoothly to the nearest point on admin-drawn walkways without backtracking.
+		if len(activeEdges) > 0 && len(connectedNodeIDs) > 0 {
+			var connectedNodes []models.MapNode
+			if err := config.DB.Where("version_id = ? AND id IN ?", versionID, connectedNodeIDs).Find(&connectedNodes).Error; err == nil && len(connectedNodes) > 0 {
+				connNodeMap := make(map[uint]models.MapNode, len(connectedNodes))
+				for _, n := range connectedNodes {
+					connNodeMap[n.ID] = n
+				}
+
+				bestDistFromUser := math.Inf(1)
+				var bestEdge models.MapEdge
+				var bestSnapLat, bestSnapLng, bestDistToA, bestDistToB float64
+				hasBestEdge := false
+
+				for _, edge := range activeEdges {
+					a, okA := connNodeMap[edge.FromNode]
+					b, okB := connNodeMap[edge.ToNode]
+					if !okA || !okB {
+						continue
+					}
+					sLat, sLng, dUser, dA, dB := projectPointToSegmentMeters(lat, lng, a.Lat, a.Lng, b.Lat, b.Lng)
+					if dUser < bestDistFromUser {
+						bestDistFromUser = dUser
+						bestEdge = edge
+						bestSnapLat = sLat
+						bestSnapLng = sLng
+						bestDistToA = dA
+						bestDistToB = dB
+						hasBestEdge = true
+					}
+				}
+
+				if hasBestEdge {
+					pathA, distA, okA := services.FindShortestPath(activeEdges, bestEdge.FromNode, targetNode.ID)
+					pathB, distB, okB := services.FindShortestPath(activeEdges, bestEdge.ToNode, targetNode.ID)
+
+					totalA := bestDistToA + distA
+					totalB := bestDistToB + distB
+
+					if okA && (!okB || totalA <= totalB) {
+						startNode = connNodeMap[bestEdge.FromNode]
+						nodeIDs = pathA
+						totalDistance = distA
+						snapDistToStartM = bestDistToA
+						found = true
+					} else if okB {
+						startNode = connNodeMap[bestEdge.ToNode]
+						nodeIDs = pathB
+						totalDistance = distB
+						snapDistToStartM = bestDistToB
+						found = true
+					}
+
+					if found {
+						edgeCopy := bestEdge
+						snappedEdge = &edgeCopy
+						roundedUserDist := math.Round(bestDistFromUser*10) / 10
+						snappedStart = &SnappedStartInfo{
+							Lat:               bestSnapLat,
+							Lng:               bestSnapLng,
+							UserLat:           lat,
+							UserLng:           lng,
+							DistanceFromUserM: roundedUserDist,
+							EdgeID:            bestEdge.ID,
+							IsOffPath:         bestDistFromUser >= 8.0,
+						}
+						// Include segment distance from snap point to chosen endpoint (plus off-path walk if >= 5m)
+						totalDistance += snapDistToStartM
+						if bestDistFromUser >= 5.0 {
+							connectorPath = [][2]float64{
+								{lat, lng},
+								{bestSnapLat, bestSnapLng},
+							}
+							totalDistance += bestDistFromUser
+						}
+					}
+				}
+			}
 		}
-		if nearestResult.Error != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"error": "Failed to find nearest starting node",
-			})
-			return
-		}
-		if nearestResult.RowsAffected == 0 || startNode.ID == 0 {
-			c.JSON(http.StatusNotFound, gin.H{
-				"error": "ยังไม่มีข้อมูลจุดนำทางในแผนที่",
-			})
-			return
+
+		// Fallback to nearest connected node via PostGIS if no reachable segment was found
+		if !found {
+			var nearestResult *gorm.DB
+			if len(connectedNodeIDs) > 0 {
+				nearestResult = config.DB.Raw(`
+					SELECT id, version_id, name, is_building, node_type, floor, building_node_id, keywords, indoor_guide, image_url, lat, lng, created_at
+					FROM map_nodes
+					WHERE version_id = ? AND id IN ?
+					ORDER BY geom <-> ST_SetSRID(ST_MakePoint(?, ?), 4326)
+					LIMIT 1
+				`, versionID, connectedNodeIDs, lng, lat).Scan(&startNode)
+			} else {
+				nearestResult = config.DB.Raw(`
+					SELECT id, version_id, name, is_building, node_type, floor, building_node_id, keywords, indoor_guide, image_url, lat, lng, created_at
+					FROM map_nodes
+					WHERE version_id = ?
+					ORDER BY geom <-> ST_SetSRID(ST_MakePoint(?, ?), 4326)
+					LIMIT 1
+				`, versionID, lng, lat).Scan(&startNode)
+			}
+			if nearestResult.Error != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{
+					"error": "Failed to find nearest starting node",
+				})
+				return
+			}
+			if nearestResult.RowsAffected == 0 || startNode.ID == 0 {
+				c.JSON(http.StatusNotFound, gin.H{
+					"error": "ยังไม่มีข้อมูลจุดนำทางในแผนที่",
+				})
+				return
+			}
+			nodeIDs, totalDistance, found = services.FindShortestPath(activeEdges, startNode.ID, targetNode.ID)
 		}
 	}
 
-	// 4. Compute shortest path via Dijkstra on active edges.
-	nodeIDs, totalDistance, found := services.FindShortestPath(activeEdges, startNode.ID, targetNode.ID)
+	// 4. Return descriptive error if no valid path exists.
 	if !found || len(nodeIDs) == 0 {
 		errMsg := "ไม่สามารถค้นหาเส้นทางไปยังปลายทางได้ เนื่องจากยังไม่มีเส้นทางเชื่อมถึงหรือเส้นทางปิดปรับปรุงชั่วคราว"
 		if len(closedNotices) > 0 {
@@ -249,6 +394,18 @@ func GetRoute(c *gin.Context) {
 	isWheelchairFriendly := true
 	hasCoveredWalkway := false
 	hasIndoorPassthrough := false
+
+	if snappedEdge != nil && snapDistToStartM > 1.5 {
+		if !snappedEdge.IsWheelchairFriendly {
+			isWheelchairFriendly = false
+		}
+		if snappedEdge.IsCovered {
+			hasCoveredWalkway = true
+		}
+		if snappedEdge.IsIndoorPassthrough {
+			hasIndoorPassthrough = true
+		}
+	}
 
 	for i := 0; i < len(nodeIDs)-1; i++ {
 		u := nodeIDs[i]
@@ -290,7 +447,10 @@ func GetRoute(c *gin.Context) {
 		nodeLookup[n.ID] = n
 	}
 
-	pathCoords := make([][2]float64, 0, len(nodeIDs))
+	pathCoords := make([][2]float64, 0, len(nodeIDs)+1)
+	if snappedStart != nil && snapDistToStartM > 1.5 {
+		pathCoords = append(pathCoords, [2]float64{snappedStart.Lat, snappedStart.Lng})
+	}
 	routeNodes := make([]RouteNodeSummary, 0, len(nodeIDs))
 	for _, id := range nodeIDs {
 		node, ok := nodeLookup[id]
@@ -313,7 +473,7 @@ func GetRoute(c *gin.Context) {
 	roundedDistance := math.Round(totalDistance*100) / 100
 	estimatedWalkMin := math.Round((totalDistance/walkingSpeedMetersPerMin)*100) / 100
 
-	c.JSON(http.StatusOK, gin.H{
+	resp := gin.H{
 		"path":                   pathCoords,
 		"route_nodes":            routeNodes,
 		"total_distance_m":       roundedDistance,
@@ -325,5 +485,13 @@ func GetRoute(c *gin.Context) {
 		"has_indoor_passthrough": hasIndoorPassthrough,
 		"route_edges":            routeEdges,
 		"closed_notices":         closedNotices,
-	})
+	}
+	if snappedStart != nil {
+		resp["snapped_start"] = snappedStart
+	}
+	if len(connectorPath) >= 2 {
+		resp["connector_path"] = connectorPath
+	}
+
+	c.JSON(http.StatusOK, resp)
 }

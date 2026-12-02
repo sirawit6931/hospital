@@ -677,6 +677,7 @@ export function buildTurnByTurnSteps(
 
 export interface SnapResult {
   snappedCoords: [number, number];
+  closestPointOnPath: [number, number];
   distanceFromPathMeters: number;
   isSnapped: boolean;
   isOffRoute: boolean;
@@ -686,7 +687,7 @@ export interface SnapResult {
  * Projects a geographic point onto a line segment [a, b] using a local tangent-plane approximation
  * (millimeter accuracy at hospital scale) and returns the closest point and Haversine distance.
  */
-function projectPointOntoSegment(
+export function projectPointOntoSegment(
   point: [number, number],
   a: [number, number],
   b: [number, number]
@@ -735,6 +736,7 @@ export function snapToPolyline(
   if (!polyline || polyline.length === 0) {
     return {
       snappedCoords: point,
+      closestPointOnPath: point,
       distanceFromPathMeters: 0,
       isSnapped: false,
       isOffRoute: false,
@@ -751,6 +753,7 @@ export function snapToPolyline(
     const within = dist <= maxSnapMeters;
     return {
       snappedCoords: within ? polyline[0] : point,
+      closestPointOnPath: polyline[0],
       distanceFromPathMeters: dist,
       isSnapped: within,
       isOffRoute: !within,
@@ -775,6 +778,7 @@ export function snapToPolyline(
   const within = minDist <= maxSnapMeters;
   return {
     snappedCoords: within ? bestProjected : point,
+    closestPointOnPath: bestProjected,
     distanceFromPathMeters: minDist,
     isSnapped: within,
     isOffRoute: !within,

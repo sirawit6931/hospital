@@ -555,7 +555,7 @@ export default function AdminBuildingsWorkspacePage() {
 
       // Load 3D GeoJSON + overrides in background to compute "วางบนแผนที่ 3D แล้ว" status badges
       Promise.allSettled([
-        fetch("/hospital-3d-sakon.geojson").then((r) =>
+        fetch("/data/sakon-hospital-3d.json").then((r) =>
           r.ok ? (r.json() as Promise<SakonHospital3DDataset>) : null
         ),
         api.get<Map3DOverridesPayload>("/api/map-3d-overrides"),

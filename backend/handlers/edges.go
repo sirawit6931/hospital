@@ -70,6 +70,17 @@ func CreateEdge(c *gin.Context) {
 		return
 	}
 
+	var fromNode models.MapNode
+	if err := config.DB.Select("id, version_id").First(&fromNode, req.FromNode).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{
+			"error": "One or both specified nodes (from_node, to_node) were not found",
+		})
+		return
+	}
+	if rejectIfVersionLive(c, fromNode.VersionID) {
+		return
+	}
+
 	wheelchairFriendly := true
 	if req.IsWheelchairFriendly != nil {
 		wheelchairFriendly = *req.IsWheelchairFriendly
@@ -162,6 +173,9 @@ func UpdateEdge(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Edge not found"})
 		return
 	}
+	if rejectIfVersionLive(c, existing.VersionID) {
+		return
+	}
 	beforeSnap := existing
 
 	if req.Instruction != nil {
@@ -251,6 +265,9 @@ func ToggleEdgeActive(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Edge not found"})
 		return
 	}
+	if rejectIfVersionLive(c, existing.VersionID) {
+		return
+	}
 	beforeSnap := existing
 
 	nextActive := !existing.IsActive
@@ -327,6 +344,9 @@ func DeleteEdge(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{
 			"error": "Edge not found",
 		})
+		return
+	}
+	if rejectIfVersionLive(c, before.VersionID) {
 		return
 	}
 

@@ -7,6 +7,7 @@ import { useConfirm } from "@/components/providers/ConfirmDialogProvider";
 import { useUnsavedGuard } from "@/components/providers/UnsavedChangesProvider";
 import {
   Accessibility,
+  AlertCircle,
   AlertTriangle,
   ArrowDown,
   ArrowLeft,
@@ -82,10 +83,13 @@ import type {
 import {
   EMPTY_MAP_3D_OVERRIDES,
   WALL_MAP_COLOR_PRESETS,
+  computeElementAreaMetrics,
   computePlaced3DBuildingNodeIds,
   createRectBuildingRing,
   inferHeightFromBuilding,
   ringCentroid,
+  rotatePolygonRingAroundCenter,
+  scalePolygonRingAroundAnchor,
   type Building3DOverride,
   type Building3DProps,
   type Custom3DPart,
@@ -214,6 +218,12 @@ export default function AdminMapPage() {
   // Map Versioning state (Live / Clone Draft / Switch Live)
   const [versions, setVersions] = useState<MapVersion[]>([]);
   const [activeVersionId, setActiveVersionId] = useState<number | null>(null);
+  const activeVersion = useMemo(
+    () => versions.find((v) => v.id === activeVersionId) ?? versions[0] ?? null,
+    [versions, activeVersionId]
+  );
+  // LIVE versions are strictly Read-Only; all edits happen inside a [DRAFT] version
+  const isReadOnly = Boolean(activeVersion?.is_live);
   const [isVersionBusy, setIsVersionBusy] = useState(false);
   const [cloneModalOpen, setCloneModalOpen] = useState(false);
   const [cloneName, setCloneName] = useState("");
@@ -230,6 +240,7 @@ export default function AdminMapPage() {
     is_live: boolean;
   } | null>(null);
   const [liveWarningDismissed, setLiveWarningDismissed] = useState(false);
+  const [draftRecoveryDismissed, setDraftRecoveryDismissed] = useState(false);
 
   // Full-Viewport UI & Floating Popover state
   const [sidebarHidden, setSidebarHidden] = useState(false);
@@ -361,7 +372,7 @@ export default function AdminMapPage() {
   useEffect(() => {
     Promise.allSettled([
       api.get<Category[]>("/api/admin/categories"),
-      fetch("/hospital-3d-sakon.geojson").then((r) =>
+      fetch("/data/sakon-hospital-3d.json").then((r) =>
         r.ok ? (r.json() as Promise<SakonHospital3DDataset>) : null
       ),
     ]).then(([catRes, geoRes]) => {
@@ -621,9 +632,40 @@ export default function AdminMapPage() {
     return () => window.removeEventListener("admin-sidebar-state", onState);
   }, []);
 
-  // Guard browser refresh/close and Admin Sidebar navigation when 3D model has unsaved or in-flight edits
+  // Guard browser refresh/close and Admin Sidebar navigation when 3D model has unsaved or in-flight edits (Draft only)
   const is3DSavePendingOrActive =
-    hasUnsaved3D || isSaving3D || autoSaveStatus === "pending";
+    !isReadOnly && (hasUnsaved3D || isSaving3D || autoSaveStatus === "pending");
+
+  // Immediately clear any in-progress drawing, vertex handles, modals, or editing modes when switching to a LIVE (Read-Only) version
+  useEffect(() => {
+    if (!isReadOnly) return;
+    setMode("select");
+    setDraftPathPoints([]);
+    setIsDrawingWalkway(false);
+    setDraftWalkwayPoints([]);
+    setClickToPlace3D(false);
+    setClickToMove3D(false);
+    setPlacingElementKind(null);
+    setPlacingBuildingNodeId(null);
+    setPlacePickerOpen(false);
+    setEditVertices3D(false);
+    setSelectedSourceNodeId(null);
+    setSelectedWalkway(null);
+    setNodeModal(null);
+    setEdgeModal(null);
+    setEditVersionModal(null);
+    setHasUnsaved3D(false);
+    setAutoSaveStatus("idle");
+    setRecoverableDraft(null);
+    // Clean up any stale localStorage 3D draft for LIVE versions so it can never reappear
+    if (activeVersionId) {
+      try {
+        window.localStorage.removeItem(getLocal3DDraftKey(activeVersionId));
+      } catch {
+        // ignore storage errors
+      }
+    }
+  }, [isReadOnly, activeVersionId, getLocal3DDraftKey]);
 
   useUnsavedGuard("admin-map-3d", {
     isDirty: is3DSavePendingOrActive,
@@ -669,12 +711,15 @@ export default function AdminMapPage() {
 
   const handleSwitchVersion = async (nextVersionId: number) => {
     if (nextVersionId === activeVersionId) return;
-    if (hasUnsaved3D) {
+    const hasPendingEdits =
+      !isReadOnly &&
+      (hasUnsaved3D || draftPathPoints.length > 0 || isDrawingWalkway);
+    if (hasPendingEdits) {
       const ok = await confirm({
         variant: "warning",
-        title: "ยังไม่ได้บันทึกการแก้ไขโมเดล 3D",
+        title: "มีการแก้ไขค้างอยู่ในฉบับร่างนี้",
         description:
-          "มีการปรับแต่งโมเดล 3D ค้างไว้ในเวอร์ชันปัจจุบัน หากสลับเวอร์ชันตอนนี้การแก้ไขที่ยังไม่บันทึกจะหายไป ต้องการสลับเวอร์ชันใช่หรือไม่?",
+          "คุณมีการแก้ไขแผนที่ 3D หรือเส้นทางที่ยังไม่ได้บันทึก หากสลับเวอร์ชันตอนนี้การแก้ไขที่ยังไม่บันทึกจะหายไป ต้องการสลับเวอร์ชันใช่หรือไม่?",
         confirmLabel: "สลับเวอร์ชันโดยไม่บันทึก",
         cancelLabel: "ยกเลิก",
       });
@@ -682,7 +727,42 @@ export default function AdminMapPage() {
     }
     setActiveVersionId(nextVersionId);
     setLiveWarningDismissed(false);
+    setDraftRecoveryDismissed(false);
     await loadVersionData(nextVersionId);
+  };
+
+  // One-click "สร้างฉบับร่างเพื่อแก้ไข" directly from the LIVE Read-Only banner
+  const handleQuickCreateDraftFromLive = async () => {
+    if (!activeVersionId || !activeVersion || isVersionBusy) return;
+    setIsVersionBusy(true);
+    try {
+      const nowStamp = new Date().toLocaleString("th-TH", {
+        day: "2-digit",
+        month: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+      const autoName = `ฉบับร่างจาก ${activeVersion.name} (${nowStamp})`;
+      const res = await api.post<MapVersion>(
+        `/api/admin/map-versions/${activeVersionId}/clone`,
+        {
+          name: autoName,
+          description: `คัดลอกจากเวอร์ชันใช้งานจริง #${activeVersion.id} (${activeVersion.name})`,
+          keep_buildings_only: false,
+        }
+      );
+      setLiveWarningDismissed(false);
+      setDraftPathPoints([]);
+      await loadVersionsAndMap(res.data.id);
+      showToast("success", "สร้างฉบับร่างและเข้าสู่โหมดแก้ไขแล้ว");
+    } catch (err) {
+      showToast(
+        "error",
+        extractApiError(err, "ไม่สามารถสร้างฉบับร่างจากเวอร์ชันจริงได้")
+      );
+    } finally {
+      setIsVersionBusy(false);
+    }
   };
 
   const handleOpenCloneModal = () => {
@@ -1620,6 +1700,7 @@ export default function AdminMapPage() {
 
   const handleSave3DOverrides = useCallback(
     async (options?: { silent?: boolean }) => {
+      if (isReadOnly) return;
       const silent = Boolean(options?.silent);
       const seq = ++saveSeqRef.current;
       const payload = overrides3DRef.current;
@@ -1718,9 +1799,9 @@ export default function AdminMapPage() {
   );
 
   // Debounced Auto-save (1.8s after admin stops editing 3D blocks, orange walkways, or campus elements)
-  // Lightweight Local Draft Backup (1s debounce to localStorage — zero GPU impact, protects against network drops/server crashes)
+  // Lightweight Local Draft Backup (1s debounce to localStorage — strictly Draft only, never writes on LIVE)
   useEffect(() => {
-    if (!hasUnsaved3D) return;
+    if (isReadOnly || !hasUnsaved3D) return;
     const draftTimer = window.setTimeout(() => {
       try {
         window.localStorage.setItem(
@@ -1736,21 +1817,22 @@ export default function AdminMapPage() {
       }
     }, 1000);
     return () => window.clearTimeout(draftTimer);
-  }, [hasUnsaved3D, overrides3D, activeVersionId, getLocal3DDraftKey]);
+  }, [isReadOnly, hasUnsaved3D, overrides3D, activeVersionId, getLocal3DDraftKey]);
 
-  // Smooth Debounced Server Auto-save (4.5s after admin stops editing — skips MapLibre re-render for 0% lag)
+  // Smooth Debounced Server Auto-save (4.5s after admin stops editing — disabled in LIVE Read-Only mode)
   useEffect(() => {
-    if (!hasUnsaved3D || !autoSaveEnabled) return;
+    if (isReadOnly || !hasUnsaved3D || !autoSaveEnabled) return;
     setAutoSaveStatus((prev) => (prev === "pending" ? prev : "pending"));
     const timer = window.setTimeout(() => {
       void handleSave3DOverrides({ silent: true });
     }, 4500);
     return () => window.clearTimeout(timer);
-  }, [hasUnsaved3D, autoSaveEnabled, overrides3D, handleSave3DOverrides]);
+  }, [isReadOnly, hasUnsaved3D, autoSaveEnabled, overrides3D, handleSave3DOverrides]);
 
-  // Auto-sync pending 3D edits back to server as soon as internet connection is restored
+  // Auto-sync pending 3D edits back to server as soon as internet connection is restored (Draft only)
   useEffect(() => {
     const handleOnline = () => {
+      if (isReadOnly) return;
       if (hasUnsaved3D || autoSaveStatus === "error") {
         showToast(
           "success",
@@ -1761,7 +1843,7 @@ export default function AdminMapPage() {
     };
     window.addEventListener("online", handleOnline);
     return () => window.removeEventListener("online", handleOnline);
-  }, [hasUnsaved3D, autoSaveStatus, handleSave3DOverrides, showToast]);
+  }, [isReadOnly, hasUnsaved3D, autoSaveStatus, handleSave3DOverrides, showToast]);
 
   const selectedElement: CustomMapElement | null =
     (overrides3D.custom_elements || []).find(
@@ -1938,6 +2020,7 @@ export default function AdminMapPage() {
 
   // Mode 1: Click empty map -> Open modal to create a new Node, draw_path -> append waypoint, OR place/move 3D model
   const handleMapClick = (lat: number, lng: number) => {
+    if (isReadOnly) return;
     if (mode === "draw_path") {
       setDraftPathPoints((prev) => [
         ...prev,
@@ -1995,6 +2078,7 @@ export default function AdminMapPage() {
   // Drag & Drop existing MapNode on 3D map -> live edge distance recalc + PostGIS DB save + Undo support
   const handleDragNodeEnd = useCallback(
     async (node: MapNode, newLat: number, newLng: number) => {
+      if (isReadOnly) return;
       if (
         Math.abs(node.lat - newLat) < 1e-6 &&
         Math.abs(node.lng - newLng) < 1e-6
@@ -2111,8 +2195,15 @@ export default function AdminMapPage() {
     showToast("success", "สร้างเส้นส้มใหม่แล้ว — ปรับแต่งหรือกดบันทึกเส้นส้มได้เลย");
   }, [draftWalkwayPoints, upsertWalkwayLine, showToast]);
 
-  // Click existing node -> behavior depends on active mode
+  // Click existing node -> behavior depends on active mode (Read-Only in LIVE)
   const handleNodeClick = async (node: MapNode) => {
+    if (isReadOnly) {
+      showToast(
+        "success",
+        `${node.name || "จุดแยกทางเดิน"} (#${node.id}) — โหมดดูอย่างเดียว (LIVE)`
+      );
+      return;
+    }
     if (mode === "draw_path") {
       setDraftPathPoints((prev) => {
         const last = prev[prev.length - 1];
@@ -2190,8 +2281,15 @@ export default function AdminMapPage() {
     }
   };
 
-  // Click existing edge -> open edit modal or delete
+  // Click existing edge -> open edit modal or delete (Read-Only in LIVE)
   const handleEdgeClick = async (edge: MapEdge) => {
+    if (isReadOnly) {
+      showToast(
+        "success",
+        `เส้นทาง #${edge.id} (${Math.round(edge.distance_m)} ม.) — โหมดดูอย่างเดียว (LIVE)`
+      );
+      return;
+    }
     if (mode === "select" || mode === "toggle_edge") {
       setEdgeModal({
         id: edge.id,
@@ -2416,6 +2514,7 @@ export default function AdminMapPage() {
 
   // Unified layout-independent keyboard shortcuts using `e.code` + `useRef` (works 100% on BOTH Thai & English keyboards with ZERO stale closures!)
   const shortcutsStateRef = useRef({
+    isReadOnly,
     mode,
     selected3D,
     selectedElement,
@@ -2450,6 +2549,7 @@ export default function AdminMapPage() {
     updateSelected3DField,
   });
   shortcutsStateRef.current = {
+    isReadOnly,
     mode,
     selected3D,
     selectedElement,
@@ -2497,33 +2597,35 @@ export default function AdminMapPage() {
 
       const hasCtrl = e.ctrlKey || e.metaKey;
 
-      // Ctrl/Cmd + S (e.code === 'KeyS') works in Thai & English even inside inputs!
+      // Ctrl/Cmd + S (e.code === 'KeyS') works in Thai & English even inside inputs! (Draft only)
       if (hasCtrl && e.code === "KeyS") {
         e.preventDefault();
-        void s.handleSave3DOverrides({ silent: false });
+        if (!s.isReadOnly) {
+          void s.handleSave3DOverrides({ silent: false });
+        }
         return;
       }
 
       if (isTyping) return;
 
-      // Ctrl/Cmd + Y or Ctrl/Cmd + Shift + Z -> Redo
+      // Ctrl/Cmd + Y or Ctrl/Cmd + Shift + Z -> Redo (Draft only)
       if (hasCtrl && (e.code === "KeyY" || (e.shiftKey && e.code === "KeyZ"))) {
         e.preventDefault();
-        if (s.redoCount > 0) s.handleRedo3D();
+        if (!s.isReadOnly && s.redoCount > 0) s.handleRedo3D();
         return;
       }
 
-      // Ctrl/Cmd + Z -> Undo
+      // Ctrl/Cmd + Z -> Undo (Draft only)
       if (hasCtrl && !e.shiftKey && e.code === "KeyZ") {
         e.preventDefault();
-        s.handleGlobalUndo();
+        if (!s.isReadOnly) s.handleGlobalUndo();
         return;
       }
 
-      // Ctrl/Cmd + D -> Duplicate selected 3D block
+      // Ctrl/Cmd + D -> Duplicate selected 3D block (Draft only)
       if (hasCtrl && e.code === "KeyD") {
         e.preventDefault();
-        if (s.selected3D) s.handleDuplicateSelected3D();
+        if (!s.isReadOnly && s.selected3D) s.handleDuplicateSelected3D();
         return;
       }
 
@@ -2604,6 +2706,25 @@ export default function AdminMapPage() {
         return;
       }
 
+      if (e.code === "KeyS") {
+        e.preventDefault();
+        setShowSatelliteUnderlay((prev) => {
+          const next = !prev;
+          if (next && s.buildingOpacity > 0.75) setBuildingOpacity(0.55);
+          else if (!next && s.buildingOpacity < 0.75) setBuildingOpacity(0.92);
+          return next;
+        });
+        return;
+      }
+      if (e.code === "KeyF") {
+        e.preventDefault();
+        handleToggleFullscreen();
+        return;
+      }
+
+      // Block all remaining editing/creation/delete shortcuts in LIVE Read-Only mode
+      if (s.isReadOnly) return;
+
       // Layout-independent Tool & Workspace shortcuts (work identically in Thai & English!)
       if (e.code === "KeyV") {
         e.preventDefault();
@@ -2652,21 +2773,6 @@ export default function AdminMapPage() {
           e.preventDefault();
           s.handleToggleVertexEdit();
         }
-        return;
-      }
-      if (e.code === "KeyS") {
-        e.preventDefault();
-        setShowSatelliteUnderlay((prev) => {
-          const next = !prev;
-          if (next && s.buildingOpacity > 0.75) setBuildingOpacity(0.55);
-          else if (!next && s.buildingOpacity < 0.75) setBuildingOpacity(0.92);
-          return next;
-        });
-        return;
-      }
-      if (e.code === "KeyF") {
-        e.preventDefault();
-        handleToggleFullscreen();
         return;
       }
 
@@ -2761,8 +2867,6 @@ export default function AdminMapPage() {
 
   const buildingCount = nodes.filter((n) => n.is_building).length;
   const closedEdgeCount = edges.filter((e) => !e.is_active).length;
-  const activeVersion =
-    versions.find((v) => v.id === activeVersionId) ?? versions[0] ?? null;
 
   const modeHint: Record<AdminEditorMode, string> = {
     select:
@@ -2994,6 +3098,7 @@ export default function AdminMapPage() {
         <div className="absolute inset-0">
           {mapViewMode === "3d" ? (
             <Admin3DMapEditor
+              readOnly={isReadOnly}
               mapViewMode={mapViewMode}
               onChangeMapViewMode={setMapViewMode}
               mode={mode}
@@ -3012,6 +3117,11 @@ export default function AdminMapPage() {
               onLiveVertexRingChange={handleLiveVertexRingChange}
               selectedElement={selectedElement}
               onLiveTransformElement={(patch) => updateSelectedElement(patch)}
+              onDoubleClickElement={() => {
+                if (!editVertices3D) {
+                  handleToggleVertexEdit();
+                }
+              }}
               isPlacingBlock3D={clickToPlace3D || placingElementKind !== null}
               ghostBlockTemplate={{
                 width_m: 24,
@@ -3183,7 +3293,7 @@ export default function AdminMapPage() {
                     <span className="hidden lg:inline">คัดลอก</span>
                   </button>
 
-                  {activeVersion && (
+                  {activeVersion && !isReadOnly && (
                     <button
                       type="button"
                       onClick={() =>
@@ -3208,60 +3318,62 @@ export default function AdminMapPage() {
                       type="button"
                       onClick={() => handlePublishVersion(activeVersion)}
                       disabled={isVersionBusy}
-                      title="ตั้งเวอร์ชันฉบับร่างนี้เป็นแผนที่ใช้งานจริง (Publish Live)"
+                      title="เผยแพร่เวอร์ชันฉบับร่างนี้เป็นแผนที่ใช้งานจริง (Publish LIVE)"
                       className="h-9 px-2.5 rounded-xl bg-[#047857] hover:bg-emerald-800 text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-xs shrink-0 cursor-pointer transition-colors"
                     >
                       <UploadCloud className="w-3.5 h-3.5" />
-                      <span className="hidden sm:inline">ตั้งเป็นแผนที่จริง</span>
+                      <span className="hidden sm:inline">เผยแพร่เป็น LIVE</span>
                     </button>
                   )}
 
-                  {/* Primary Quick-Save Button (always visible on the front toolbar; highlights brightly when edited) */}
-                  <button
-                    type="button"
-                    onClick={() => void handleSave3DOverrides({ silent: false })}
-                    disabled={isSaving3D}
-                    title={
-                      hasUnsaved3D
-                        ? "มีการแก้ไขที่ยังไม่บันทึก — คลิกเพื่อบันทึกทันที (Ctrl+S)"
-                        : "บันทึกข้อมูลแผนที่ 3D แล้ว (คลิกเพื่อบันทึกซ้ำ / Ctrl+S)"
-                    }
-                    aria-label="บันทึกแผนที่ 3D"
-                    className={`h-9 px-3 rounded-xl border text-xs font-bold inline-flex items-center gap-1.5 shrink-0 transition-all cursor-pointer ${isSaving3D || autoSaveStatus === "saving"
-                      ? "bg-sky-600 border-sky-600 text-white shadow-xs"
-                      : autoSaveStatus === "error"
-                        ? "bg-[#BE123C] hover:bg-rose-800 border-rose-700 text-white shadow-sm"
-                        : hasUnsaved3D
-                          ? "bg-amber-500 hover:bg-amber-600 border-amber-600 text-white shadow-sm ring-2 ring-amber-400/40"
-                          : "bg-emerald-50 hover:bg-emerald-100 border-emerald-200 text-emerald-700"
-                      }`}
-                  >
-                    {isSaving3D || autoSaveStatus === "saving" ? (
-                      <>
-                        <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                        <span>กำลังบันทึก...</span>
-                      </>
-                    ) : autoSaveStatus === "error" ? (
-                      <>
-                        <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                        <span>บันทึกใหม่</span>
-                      </>
-                    ) : hasUnsaved3D ? (
-                      <>
-                        <span className="relative flex h-2 w-2 shrink-0">
-                          <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-white opacity-80" />
-                          <span className="relative inline-flex rounded-full h-2 w-2 bg-white" />
-                        </span>
-                        <Save className="w-3.5 h-3.5 shrink-0" />
-                        <span>บันทึก</span>
-                      </>
-                    ) : (
-                      <>
-                        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                        <span>บันทึกแล้ว</span>
-                      </>
-                    )}
-                  </button>
+                  {/* Primary Quick-Save Button (Draft only; hidden in LIVE Read-Only mode) */}
+                  {!isReadOnly && (
+                    <button
+                      type="button"
+                      onClick={() => void handleSave3DOverrides({ silent: false })}
+                      disabled={isSaving3D}
+                      title={
+                        hasUnsaved3D
+                          ? "มีการแก้ไขที่ยังไม่บันทึก — คลิกเพื่อบันทึกทันที (Ctrl+S)"
+                          : "บันทึกข้อมูลแผนที่ 3D แล้ว (คลิกเพื่อบันทึกซ้ำ / Ctrl+S)"
+                      }
+                      aria-label="บันทึกแผนที่ 3D"
+                      className={`h-9 px-3 rounded-xl border text-xs font-bold inline-flex items-center gap-1.5 shrink-0 transition-all cursor-pointer ${isSaving3D || autoSaveStatus === "saving"
+                        ? "bg-sky-600 border-sky-600 text-white shadow-xs"
+                        : autoSaveStatus === "error"
+                          ? "bg-[#BE123C] hover:bg-rose-800 border-rose-700 text-white shadow-sm"
+                          : hasUnsaved3D
+                            ? "bg-amber-500 hover:bg-amber-600 border-amber-600 text-white shadow-sm ring-2 ring-amber-400/40"
+                            : "bg-emerald-50 hover:bg-emerald-100 border-emerald-200 text-emerald-700"
+                        }`}
+                    >
+                      {isSaving3D || autoSaveStatus === "saving" ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                          <span>กำลังบันทึก...</span>
+                        </>
+                      ) : autoSaveStatus === "error" ? (
+                        <>
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                          <span>บันทึกใหม่</span>
+                        </>
+                      ) : hasUnsaved3D ? (
+                        <>
+                          <span className="relative flex h-2 w-2 shrink-0">
+                            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-white opacity-80" />
+                            <span className="relative inline-flex rounded-full h-2 w-2 bg-white" />
+                          </span>
+                          <Save className="w-3.5 h-3.5 shrink-0" />
+                          <span>บันทึก</span>
+                        </>
+                      ) : (
+                        <>
+                          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                          <span>บันทึกแล้ว</span>
+                        </>
+                      )}
+                    </button>
+                  )}
                 </div>
 
                 <div className="h-5 w-px bg-slate-200 shrink-0" />
@@ -3288,87 +3400,91 @@ export default function AdminMapPage() {
                     )}
                   </button>
 
-                  <button
-                    type="button"
-                    onClick={() => handleModeChange("add_node")}
-                    title="1. เพิ่ม/แก้ไขตึกและจุด"
-                    aria-label="1. เพิ่ม/แก้ไขตึกและจุด"
-                    className={`h-9 px-2.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${mode === "add_node"
-                      ? "bg-[#0F766E] text-white shadow-xs"
-                      : "text-slate-600 hover:bg-slate-100"
-                      }`}
-                  >
-                    <Plus className="w-4 h-4 shrink-0" />
-                    {mode === "add_node" && (
-                      <span className="hidden xl:inline">{modeLabel.add_node}</span>
-                    )}
-                  </button>
+                  {!isReadOnly && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => handleModeChange("add_node")}
+                        title="1. เพิ่ม/แก้ไขตึกและจุด"
+                        aria-label="1. เพิ่ม/แก้ไขตึกและจุด"
+                        className={`h-9 px-2.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${mode === "add_node"
+                          ? "bg-[#0F766E] text-white shadow-xs"
+                          : "text-slate-600 hover:bg-slate-100"
+                          }`}
+                      >
+                        <Plus className="w-4 h-4 shrink-0" />
+                        {mode === "add_node" && (
+                          <span className="hidden xl:inline">{modeLabel.add_node}</span>
+                        )}
+                      </button>
 
-                  <button
-                    type="button"
-                    onClick={() => handleModeChange("draw_path")}
-                    title="วาดเส้นทางอิสระ (คลิกต่อเนื่องแล้วบันทึก)"
-                    aria-label="วาดเส้นทางอิสระ"
-                    className={`h-9 px-2.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${mode === "draw_path"
-                      ? "bg-orange-500 text-white shadow-xs"
-                      : "text-slate-600 hover:bg-slate-100"
-                      }`}
-                  >
-                    <PenTool className="w-4 h-4 shrink-0" />
-                    {mode === "draw_path" && (
-                      <span className="hidden xl:inline">{modeLabel.draw_path}</span>
-                    )}
-                  </button>
+                      <button
+                        type="button"
+                        onClick={() => handleModeChange("draw_path")}
+                        title="วาดเส้นทางอิสระ (คลิกต่อเนื่องแล้วบันทึก)"
+                        aria-label="วาดเส้นทางอิสระ"
+                        className={`h-9 px-2.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${mode === "draw_path"
+                          ? "bg-orange-500 text-white shadow-xs"
+                          : "text-slate-600 hover:bg-slate-100"
+                          }`}
+                      >
+                        <PenTool className="w-4 h-4 shrink-0" />
+                        {mode === "draw_path" && (
+                          <span className="hidden xl:inline">{modeLabel.draw_path}</span>
+                        )}
+                      </button>
 
-                  <button
-                    type="button"
-                    onClick={() => handleModeChange("connect_edge")}
-                    title="2. เชื่อมเส้นทาง"
-                    aria-label="2. เชื่อมเส้นทาง"
-                    className={`h-9 px-2.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${mode === "connect_edge"
-                      ? "bg-[#0F766E] text-white shadow-xs"
-                      : "text-slate-600 hover:bg-slate-100"
-                      }`}
-                  >
-                    <GitBranch className="w-4 h-4 shrink-0" />
-                    {mode === "connect_edge" && (
-                      <span className="hidden xl:inline">
-                        {modeLabel.connect_edge}
-                      </span>
-                    )}
-                  </button>
+                      <button
+                        type="button"
+                        onClick={() => handleModeChange("connect_edge")}
+                        title="2. เชื่อมเส้นทาง"
+                        aria-label="2. เชื่อมเส้นทาง"
+                        className={`h-9 px-2.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${mode === "connect_edge"
+                          ? "bg-[#0F766E] text-white shadow-xs"
+                          : "text-slate-600 hover:bg-slate-100"
+                          }`}
+                      >
+                        <GitBranch className="w-4 h-4 shrink-0" />
+                        {mode === "connect_edge" && (
+                          <span className="hidden xl:inline">
+                            {modeLabel.connect_edge}
+                          </span>
+                        )}
+                      </button>
 
-                  <button
-                    type="button"
-                    onClick={() => handleModeChange("toggle_edge")}
-                    title="3. เปิด/ปิด และแก้ไขคุณสมบัติเส้นทาง"
-                    aria-label="3. เปิด/ปิดเส้นทาง"
-                    className={`h-9 px-2.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${mode === "toggle_edge"
-                      ? "bg-[#1D4ED8] text-white shadow-xs"
-                      : "text-slate-600 hover:bg-slate-100"
-                      }`}
-                  >
-                    <ToggleLeft className="w-4 h-4 shrink-0" />
-                    {mode === "toggle_edge" && (
-                      <span className="hidden xl:inline">{modeLabel.toggle_edge}</span>
-                    )}
-                  </button>
+                      <button
+                        type="button"
+                        onClick={() => handleModeChange("toggle_edge")}
+                        title="3. เปิด/ปิด และแก้ไขคุณสมบัติเส้นทาง"
+                        aria-label="3. เปิด/ปิดเส้นทาง"
+                        className={`h-9 px-2.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${mode === "toggle_edge"
+                          ? "bg-[#1D4ED8] text-white shadow-xs"
+                          : "text-slate-600 hover:bg-slate-100"
+                          }`}
+                      >
+                        <ToggleLeft className="w-4 h-4 shrink-0" />
+                        {mode === "toggle_edge" && (
+                          <span className="hidden xl:inline">{modeLabel.toggle_edge}</span>
+                        )}
+                      </button>
 
-                  <button
-                    type="button"
-                    onClick={() => handleModeChange("delete")}
-                    title="4. ลบจุด / เส้นเชื่อม"
-                    aria-label="4. ลบจุด / เส้นเชื่อม"
-                    className={`h-9 px-2.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${mode === "delete"
-                      ? "bg-[#BE123C] text-white shadow-xs"
-                      : "text-slate-600 hover:bg-slate-100"
-                      }`}
-                  >
-                    <Trash2 className="w-4 h-4 shrink-0" />
-                    {mode === "delete" && (
-                      <span className="hidden xl:inline">{modeLabel.delete}</span>
-                    )}
-                  </button>
+                      <button
+                        type="button"
+                        onClick={() => handleModeChange("delete")}
+                        title="4. ลบจุด / เส้นเชื่อม"
+                        aria-label="4. ลบจุด / เส้นเชื่อม"
+                        className={`h-9 px-2.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${mode === "delete"
+                          ? "bg-[#BE123C] text-white shadow-xs"
+                          : "text-slate-600 hover:bg-slate-100"
+                          }`}
+                      >
+                        <Trash2 className="w-4 h-4 shrink-0" />
+                        {mode === "delete" && (
+                          <span className="hidden xl:inline">{modeLabel.delete}</span>
+                        )}
+                      </button>
+                    </>
+                  )}
 
                   <button
                     type="button"
@@ -3388,48 +3504,52 @@ export default function AdminMapPage() {
                     )}
                   </button>
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSelectedWalkway(null);
-                      setDraftWalkwayPoints([]);
-                      setIsDrawingWalkway((prev) => !prev);
-                    }}
-                    title="วาดเส้นทางเดินสีส้มใหม่ (ทางเชื่อมมีหลังคา)"
-                    aria-label="วาดเส้นส้มใหม่"
-                    className={`h-9 px-2.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${isDrawingWalkway
-                      ? "bg-orange-600 text-white shadow-xs"
-                      : "text-orange-700 hover:bg-orange-50"
-                      }`}
-                  >
-                    <Umbrella className="w-4 h-4 shrink-0" />
-                    <span className="hidden xl:inline">วาดเส้นส้ม</span>
-                  </button>
+                  {!isReadOnly && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedWalkway(null);
+                          setDraftWalkwayPoints([]);
+                          setIsDrawingWalkway((prev) => !prev);
+                        }}
+                        title="วาดเส้นทางเดินสีส้มใหม่ (ทางเชื่อมมีหลังคา)"
+                        aria-label="วาดเส้นส้มใหม่"
+                        className={`h-9 px-2.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${isDrawingWalkway
+                          ? "bg-orange-600 text-white shadow-xs"
+                          : "text-orange-700 hover:bg-orange-50"
+                          }`}
+                      >
+                        <Umbrella className="w-4 h-4 shrink-0" />
+                        <span className="hidden xl:inline">วาดเส้นส้ม</span>
+                      </button>
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (mode === "customize_3d") {
-                        setPanel3DCollapsed((prev) => !prev);
-                      } else {
-                        handleModeChange("customize_3d");
-                      }
-                    }}
-                    title="6. ปรับแต่ง/ยื่นโมเดล 3D"
-                    aria-label="6. ปรับแต่ง/ยื่นโมเดล 3D"
-                    className={`h-9 px-2.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${mode === "customize_3d"
-                      ? "bg-sky-600 text-white shadow-xs"
-                      : "text-slate-600 hover:bg-slate-100"
-                      }`}
-                  >
-                    <Box className="w-4 h-4 shrink-0" />
-                    {mode === "customize_3d" && (
-                      <span className="hidden xl:inline">
-                        {modeLabel.customize_3d}
-                        {hasUnsaved3D ? " *" : ""}
-                      </span>
-                    )}
-                  </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (mode === "customize_3d") {
+                            setPanel3DCollapsed((prev) => !prev);
+                          } else {
+                            handleModeChange("customize_3d");
+                          }
+                        }}
+                        title="6. ปรับแต่ง/ยื่นโมเดล 3D"
+                        aria-label="6. ปรับแต่ง/ยื่นโมเดล 3D"
+                        className={`h-9 px-2.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${mode === "customize_3d"
+                          ? "bg-sky-600 text-white shadow-xs"
+                          : "text-slate-600 hover:bg-slate-100"
+                          }`}
+                      >
+                        <Box className="w-4 h-4 shrink-0" />
+                        {mode === "customize_3d" && (
+                          <span className="hidden xl:inline">
+                            {modeLabel.customize_3d}
+                            {hasUnsaved3D ? " *" : ""}
+                          </span>
+                        )}
+                      </button>
+                    </>
+                  )}
 
                   <div className="h-5 w-px bg-slate-200 shrink-0" />
 
@@ -3446,36 +3566,40 @@ export default function AdminMapPage() {
                       <ExternalLink className="w-3.5 h-3.5" />
                     </a>
                   )}
-                  <button
-                    type="button"
-                    onClick={handleGlobalUndo}
-                    disabled={
-                      isUndoingMap ||
-                      (draftPathPoints.length === 0 &&
-                        undoStack.length === 0 &&
-                        mapUndoStack.length === 0)
-                    }
-                    title="ย้อนกลับ (Ctrl+Z)"
-                    aria-label="ย้อนกลับ"
-                    className="w-9 h-9 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 disabled:opacity-35 text-slate-700 flex items-center justify-center transition-colors cursor-pointer"
-                  >
-                    {isUndoingMap ? (
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                    ) : (
-                      <Undo2 className="w-4 h-4" />
-                    )}
-                  </button>
+                  {!isReadOnly && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={handleGlobalUndo}
+                        disabled={
+                          isUndoingMap ||
+                          (draftPathPoints.length === 0 &&
+                            undoStack.length === 0 &&
+                            mapUndoStack.length === 0)
+                        }
+                        title="ย้อนกลับ (Ctrl+Z)"
+                        aria-label="ย้อนกลับ"
+                        className="w-9 h-9 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 disabled:opacity-35 text-slate-700 flex items-center justify-center transition-colors cursor-pointer"
+                      >
+                        {isUndoingMap ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <Undo2 className="w-4 h-4" />
+                        )}
+                      </button>
 
-                  <button
-                    type="button"
-                    onClick={handleRedo3D}
-                    disabled={redoStack.length === 0}
-                    title="ทำซ้ำ (Ctrl+Y / Ctrl+Shift+Z)"
-                    aria-label="ทำซ้ำ"
-                    className="w-9 h-9 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 disabled:opacity-35 text-slate-700 flex items-center justify-center transition-colors cursor-pointer"
-                  >
-                    <Redo2 className="w-4 h-4" />
-                  </button>
+                      <button
+                        type="button"
+                        onClick={handleRedo3D}
+                        disabled={redoStack.length === 0}
+                        title="ทำซ้ำ (Ctrl+Y / Ctrl+Shift+Z)"
+                        aria-label="ทำซ้ำ"
+                        className="w-9 h-9 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 disabled:opacity-35 text-slate-700 flex items-center justify-center transition-colors cursor-pointer"
+                      >
+                        <Redo2 className="w-4 h-4" />
+                      </button>
+                    </>
+                  )}
 
                   <button
                     type="button"
@@ -3505,30 +3629,33 @@ export default function AdminMapPage() {
                   </button>
                 </div>
 
-                <div className="h-5 w-px bg-slate-200 shrink-0" />
-
-                {/* Auto-Save Toggle */}
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => setAutoSaveEnabled((prev) => !prev)}
-                    title={
-                      autoSaveEnabled
-                        ? "ปิดระบบบันทึกอัตโนมัติ (ต้องกดบันทึกเอง)"
-                        : "เปิดระบบบันทึกอัตโนมัติ (บันทึกหลังหยุดแก้ไข 4.5 วิ + สำรองในเครื่องอัตโนมัติ)"
-                    }
-                    className={`h-9 px-2.5 rounded-xl border text-[11px] font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${autoSaveEnabled
-                      ? "bg-teal-50 border-teal-200 text-[#0F766E] hover:bg-teal-100"
-                      : "bg-slate-100 border-slate-200 text-slate-500 hover:bg-slate-200"
-                      }`}
-                  >
-                    <span
-                      className={`w-2 h-2 rounded-full shrink-0 ${autoSaveEnabled ? "bg-emerald-500" : "bg-slate-400"
-                        }`}
-                    />
-                    <span>{autoSaveEnabled ? "อัตโนมัติ: เปิด" : "อัตโนมัติ: ปิด"}</span>
-                  </button>
-                </div>
+                {/* Auto-Save Toggle (Draft only) */}
+                {!isReadOnly && (
+                  <>
+                    <div className="h-5 w-px bg-slate-200 shrink-0" />
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setAutoSaveEnabled((prev) => !prev)}
+                        title={
+                          autoSaveEnabled
+                            ? "ปิดระบบบันทึกอัตโนมัติ (ต้องกดบันทึกเอง)"
+                            : "เปิดระบบบันทึกอัตโนมัติ (บันทึกหลังหยุดแก้ไข 4.5 วิ + สำรองในเครื่องอัตโนมัติ)"
+                        }
+                        className={`h-9 px-2.5 rounded-xl border text-[11px] font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${autoSaveEnabled
+                          ? "bg-teal-50 border-teal-200 text-[#0F766E] hover:bg-teal-100"
+                          : "bg-slate-100 border-slate-200 text-slate-500 hover:bg-slate-200"
+                          }`}
+                      >
+                        <span
+                          className={`w-2 h-2 rounded-full shrink-0 ${autoSaveEnabled ? "bg-emerald-500" : "bg-slate-400"
+                            }`}
+                        />
+                        <span>{autoSaveEnabled ? "อัตโนมัติ: เปิด" : "อัตโนมัติ: ปิด"}</span>
+                      </button>
+                    </div>
+                  </>
+                )}
 
                 <div className="h-5 w-px bg-slate-200 shrink-0" />
 
@@ -3566,23 +3693,30 @@ export default function AdminMapPage() {
               )}
             </div>
 
-            {/* Live Version Safety Hint Pill (compact, dismissible) */}
-            {activeVersion?.is_live && !liveWarningDismissed && (
-              <div className="pointer-events-auto self-start bg-amber-50/95 backdrop-blur border border-amber-200 shadow-sm rounded-xl px-3 py-1.5 flex items-center gap-2 text-xs text-amber-900">
-                <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                <span className="font-medium">กำลังแก้เวอร์ชันจริง</span>
+            {/* LIVE Version Read-Only Slim Floating Pill (clean, minimal, dismissible via X) */}
+            {isReadOnly && activeVersion && !liveWarningDismissed && (
+              <div className="pointer-events-auto self-start bg-white/90 backdrop-blur-md border border-slate-200/80 shadow-sm rounded-full py-1.5 px-3 inline-flex items-center gap-2 text-xs text-slate-700">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-slate-700">
+                  <Lock className="w-[13px] h-[13px] text-teal-600 shrink-0" />
+                  <span>โหมดดูอย่างเดียว (LIVE)</span>
+                </span>
                 <button
                   type="button"
-                  onClick={handleOpenCloneModal}
-                  className="px-2 py-0.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-white text-[11px] font-bold shrink-0 cursor-pointer"
+                  onClick={handleQuickCreateDraftFromLive}
+                  disabled={isVersionBusy}
+                  className="bg-teal-600 hover:bg-teal-700 disabled:opacity-60 text-white text-xs font-semibold px-2.5 py-1 rounded-full inline-flex items-center gap-1 shrink-0 cursor-pointer transition-colors"
                 >
-                  คัดลอกฉบับร่าง
+                  {isVersionBusy && (
+                    <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                  )}
+                  <span>สร้างฉบับร่าง</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => setLiveWarningDismissed(true)}
-                  aria-label="ปิด"
-                  className="w-5 h-5 rounded hover:bg-amber-200/70 text-amber-800 flex items-center justify-center shrink-0 cursor-pointer"
+                  title="ซ่อนแถบแจ้งเตือนนี้"
+                  aria-label="ปิดแถบแจ้งเตือนโหมดดูอย่างเดียว"
+                  className="w-5 h-5 rounded-full hover:bg-slate-200/70 text-slate-400 hover:text-slate-600 flex items-center justify-center shrink-0 cursor-pointer transition-colors"
                 >
                   <X className="w-3.5 h-3.5" />
                 </button>
@@ -3817,68 +3951,6 @@ export default function AdminMapPage() {
             )
           }
 
-          {/* Local Draft Recovery Banner (shown when unsynced localStorage backup is detected after crash/network drop) */}
-          {
-            recoverableDraft && (
-              <div className="absolute top-[70px] left-1/2 -translate-x-1/2 z-[440] max-w-[92vw] rounded-2xl bg-amber-50/98 backdrop-blur-md border border-amber-300 shadow-xl px-4 py-2.5 flex flex-wrap items-center gap-3">
-                <div className="flex items-center gap-2 text-xs font-bold text-amber-900">
-                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
-                  <span>
-                    พบงาน 3D ที่สำรองไว้ในเครื่อง (
-                    {new Date(recoverableDraft.savedAt).toLocaleTimeString("th-TH", {
-                      hour: "2-digit",
-                      minute: "2-digit",
-                    })}
-                    ) ยังไม่ได้ส่งขึ้นเซิร์ฟเวอร์
-                  </span>
-                </div>
-                <div className="flex items-center gap-1.5 ml-auto">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setOverrides3D({
-                        overrides: recoverableDraft.payload.overrides || {},
-                        custom_parts: recoverableDraft.payload.custom_parts || [],
-                        custom_elements:
-                          recoverableDraft.payload.custom_elements || [],
-                        hidden_element_ids:
-                          recoverableDraft.payload.hidden_element_ids || [],
-                        walkway_lines: recoverableDraft.payload.walkway_lines || [],
-                        hidden_walkway_line_ids:
-                          recoverableDraft.payload.hidden_walkway_line_ids || [],
-                      });
-                      setHasUnsaved3D(true);
-                      setRecoverableDraft(null);
-                      showToast(
-                        "success",
-                        "กู้คืนงาน 3D ล่าสุดจากเครื่องแล้ว กำลังซิงค์ขึ้นเซิร์ฟเวอร์..."
-                      );
-                    }}
-                    className="h-8 px-3 rounded-lg bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-bold cursor-pointer"
-                  >
-                    กู้คืนงานล่าสุด
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      try {
-                        window.localStorage.removeItem(
-                          getLocal3DDraftKey(activeVersionId)
-                        );
-                      } catch {
-                        // ignore
-                      }
-                      setRecoverableDraft(null);
-                    }}
-                    className="h-8 px-2.5 rounded-lg border border-amber-300 bg-white hover:bg-amber-100 text-amber-900 text-xs font-bold cursor-pointer"
-                  >
-                    ลบทิ้ง
-                  </button>
-                </div>
-              </div>
-            )
-          }
-
           {/* Floating Freeform Draw Path Bar */}
           {mode === "draw_path" && (
             <div className="pointer-events-auto self-start bg-white/95 backdrop-blur border border-orange-200 shadow-md rounded-xl px-3 py-2 flex flex-wrap items-center gap-2.5">
@@ -4012,22 +4084,22 @@ export default function AdminMapPage() {
           )}
         </div>
 
-        {/* Local Draft Recovery Banner (shown when unsynced localStorage backup is detected after crash/network drop) */}
-        {
-          recoverableDraft && (
-            <div className="absolute top-[70px] left-1/2 -translate-x-1/2 z-[440] max-w-[92vw] rounded-2xl bg-amber-50/98 backdrop-blur-md border border-amber-300 shadow-xl px-4 py-2.5 flex flex-wrap items-center gap-3">
-              <div className="flex items-center gap-2 text-xs font-bold text-amber-900">
-                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
-                <span>
-                  พบงาน 3D ที่สำรองไว้ในเครื่อง (
-                  {new Date(recoverableDraft.savedAt).toLocaleTimeString("th-TH", {
-                    hour: "2-digit",
-                    minute: "2-digit",
-                  })}
-                  ) ยังไม่ได้ส่งขึ้นเซิร์ฟเวอร์
-                </span>
-              </div>
-              <div className="flex items-center gap-1.5 ml-auto">
+        {/* Compact Single-Row Bottom-Right Unsaved Draft Recovery Toast (strictly Draft matching activeVersionId, never shown on LIVE) */}
+        {!isReadOnly &&
+          recoverableDraft &&
+          recoverableDraft.versionId === activeVersionId &&
+          !draftRecoveryDismissed && (
+            <div className="absolute bottom-4 right-4 z-[440] max-w-[calc(100%-32px)] bg-white/95 backdrop-blur-md border border-slate-200/90 shadow-lg rounded-xl px-3.5 py-2 flex items-center gap-2.5 text-xs text-slate-700">
+              <AlertCircle className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+              <span className="font-medium text-slate-700 whitespace-nowrap">
+                มีงาน 3D ค้างไว้ (
+                {new Date(recoverableDraft.savedAt).toLocaleTimeString("th-TH", {
+                  hour: "2-digit",
+                  minute: "2-digit",
+                })}
+                )
+              </span>
+              <div className="flex items-center gap-1.5 shrink-0">
                 <button
                   type="button"
                   onClick={() => {
@@ -4044,14 +4116,15 @@ export default function AdminMapPage() {
                     });
                     setHasUnsaved3D(true);
                     setRecoverableDraft(null);
+                    setDraftRecoveryDismissed(false);
                     showToast(
                       "success",
                       "กู้คืนงาน 3D ล่าสุดจากเครื่องแล้ว กำลังซิงค์ขึ้นเซิร์ฟเวอร์..."
                     );
                   }}
-                  className="h-8 px-3 rounded-lg bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-bold cursor-pointer"
+                  className="bg-teal-600 hover:bg-teal-700 text-white px-2.5 py-1 rounded-lg text-xs font-medium cursor-pointer transition-colors"
                 >
-                  กู้คืนงานล่าสุด
+                  กู้คืน
                 </button>
                 <button
                   type="button"
@@ -4065,14 +4138,22 @@ export default function AdminMapPage() {
                     }
                     setRecoverableDraft(null);
                   }}
-                  className="h-8 px-2.5 rounded-lg border border-amber-300 bg-white hover:bg-amber-100 text-amber-900 text-xs font-bold cursor-pointer"
+                  className="text-slate-500 hover:text-red-600 hover:bg-red-50 px-2 py-1 rounded-lg text-xs cursor-pointer transition-colors"
                 >
                   ลบทิ้ง
                 </button>
+                <button
+                  type="button"
+                  onClick={() => setDraftRecoveryDismissed(true)}
+                  title="ซ่อนแจ้งเตือนชั่วคราว"
+                  aria-label="ปิดการแจ้งเตือน"
+                  className="w-6 h-6 rounded-lg hover:bg-slate-100 text-slate-400 hover:text-slate-600 flex items-center justify-center cursor-pointer transition-colors"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
               </div>
             </div>
-          )
-        }
+          )}
       </div>{/* End Left/Main Map Canvas Flex Child */}
 
       {/* ==================== ADOBE-STYLE VERTICAL TOOL RAIL (Creation Tools + Shortcuts) ==================== */}
@@ -4112,7 +4193,9 @@ export default function AdminMapPage() {
           {/* Add 3D Block (B) */}
           <button
             type="button"
+            disabled={isReadOnly}
             onClick={() => {
+              if (isReadOnly) return;
               setClickToMove3D(false);
               setPlacingElementKind(null);
               if (clickToPlace3D) {
@@ -4127,9 +4210,13 @@ export default function AdminMapPage() {
                 setPlacePickerOpen((prev) => !prev);
               }
             }}
-            title="เพิ่มบล็อกอาคาร 3D (B)"
+            title={
+              isReadOnly
+                ? "โหมดดูอย่างเดียว (LIVE) — กรุณาสร้างฉบับร่างเพื่อแก้ไข"
+                : "เพิ่มบล็อกอาคาร 3D (B)"
+            }
             aria-label="เพิ่มบล็อกอาคาร 3D"
-            className={`w-9 h-9 rounded-xl border flex items-center justify-center transition-colors cursor-pointer shrink-0 ${clickToPlace3D || placePickerOpen
+            className={`w-9 h-9 rounded-xl border flex items-center justify-center transition-colors cursor-pointer shrink-0 disabled:opacity-35 disabled:cursor-not-allowed ${clickToPlace3D || placePickerOpen
               ? "bg-sky-600 border-sky-700 text-white shadow-xs"
               : "bg-teal-50 border-teal-200 text-[#0F766E] hover:bg-teal-100"
               }`}
@@ -4145,7 +4232,9 @@ export default function AdminMapPage() {
               <button
                 key={`rail-${item.kind}`}
                 type="button"
+                disabled={isReadOnly}
                 onClick={() => {
+                  if (isReadOnly) return;
                   setClickToPlace3D(false);
                   setClickToMove3D(false);
                   setPlacePickerOpen(false);
@@ -4153,9 +4242,13 @@ export default function AdminMapPage() {
                     prev === item.kind ? null : item.kind
                   );
                 }}
-                title={`เพิ่ม${item.label}`}
+                title={
+                  isReadOnly
+                    ? "โหมดดูอย่างเดียว (LIVE) — กรุณาสร้างฉบับร่างเพื่อแก้ไข"
+                    : `เพิ่ม${item.label}`
+                }
                 aria-label={`เพิ่ม${item.label}`}
-                className={`w-9 h-9 rounded-xl border flex items-center justify-center transition-colors cursor-pointer shrink-0 ${active
+                className={`w-9 h-9 rounded-xl border flex items-center justify-center transition-colors cursor-pointer shrink-0 disabled:opacity-35 disabled:cursor-not-allowed ${active
                   ? "bg-sky-600 border-sky-700 text-white shadow-xs"
                   : "bg-white border-slate-200 hover:bg-slate-50"
                   }`}
@@ -4174,17 +4267,22 @@ export default function AdminMapPage() {
             type="button"
             onClick={handleToggleVertexEdit}
             disabled={
-              !selected3D &&
-              !(
-                selectedElement &&
-                ["parking", "green", "water", "walkway", "tree"].includes(
-                  selectedElement.kind
-                )
-              )
+              isReadOnly ||
+              (!selected3D &&
+                !(
+                  selectedElement &&
+                  ["parking", "green", "water", "walkway", "tree"].includes(
+                    selectedElement.kind
+                  )
+                ))
             }
-            title="ดัดจุดมุมรูปทรง Polygon (P)"
+            title={
+              isReadOnly
+                ? "โหมดดูอย่างเดียว (LIVE) — กรุณาสร้างฉบับร่างเพื่อแก้ไข"
+                : "ดัดจุดมุมรูปทรง Polygon (P)"
+            }
             aria-label="ดัดจุดมุม Polygon"
-            className={`w-9 h-9 rounded-xl border flex items-center justify-center transition-colors cursor-pointer shrink-0 disabled:opacity-35 ${editVertices3D
+            className={`w-9 h-9 rounded-xl border flex items-center justify-center transition-colors cursor-pointer shrink-0 disabled:opacity-35 disabled:cursor-not-allowed ${editVertices3D
               ? "bg-sky-600 border-sky-700 text-white shadow-xs"
               : "bg-white border-slate-200 text-slate-700 hover:bg-sky-50 hover:text-sky-700"
               }`}
@@ -4417,6 +4515,32 @@ export default function AdminMapPage() {
             {/* TAB: PROPERTIES (Selected Building / Element / Building Picker) */}
             {inspectorTab === "properties" && (
               <div className="space-y-4">
+                {isReadOnly && (
+                  <div className="rounded-xl bg-slate-100 border border-slate-200 p-3 space-y-2 text-xs">
+                    <div className="flex items-center gap-1.5 font-bold text-slate-800">
+                      <Lock className="w-3.5 h-3.5 text-[#0F766E] shrink-0" />
+                      <span>โหมดดูอย่างเดียว (เวอร์ชัน LIVE)</span>
+                    </div>
+                    <p className="text-[11px] text-slate-600 leading-relaxed">
+                      สามารถคลิกดูรายละเอียดตึกและพื้นที่ได้ แต่ต้องสร้างฉบับร่างก่อนจึงจะแก้ไขตำแหน่งหรือขนาดได้
+                    </p>
+                    <button
+                      type="button"
+                      onClick={handleQuickCreateDraftFromLive}
+                      disabled={isVersionBusy}
+                      className="w-full h-8 rounded-lg bg-[#0F766E] hover:bg-[#115E59] disabled:opacity-60 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      {isVersionBusy ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" />
+                      )}
+                      <span>สร้างฉบับร่างเพื่อแก้ไข</span>
+                    </button>
+                  </div>
+                )}
+
+                <div className={isReadOnly ? "pointer-events-none opacity-65 space-y-4" : "space-y-4"}>
                 {/* Lock Status Warning Banner if selected item is locked */}
                 {((selected3D && lockedIds.has(selected3D.id)) ||
                   (selectedElement && lockedIds.has(selectedElement.id))) && (
@@ -4616,6 +4740,133 @@ export default function AdminMapPage() {
                       placeholder="ชื่อป้าย / คำอธิบาย"
                       className="w-full min-h-[36px] px-3 rounded-lg bg-white border border-slate-200 text-xs font-semibold text-[#0F172A]"
                     />
+
+                    {/* Live Dimensions, Area (sq.m) & Quick Scale/Rotate Controls for Area Elements */}
+                    {["parking", "green", "water", "walkway", "tree"].includes(
+                      selectedElement.kind
+                    ) && (() => {
+                      const metrics = computeElementAreaMetrics(selectedElement);
+                      return (
+                        <div className="rounded-lg bg-white/90 border border-teal-100 px-2.5 py-2 space-y-2">
+                          <div className="flex items-center justify-between text-[11px] font-semibold text-slate-600">
+                            <span>
+                              ขนาด ~{metrics.widthM} × {metrics.depthM} ม.
+                            </span>
+                            <span className="font-bold text-[#0F766E] tabular-nums">
+                              ~{metrics.areaSqM.toLocaleString("th-TH")} ตร.ม.
+                            </span>
+                          </div>
+                          {selectedElement.polygon_ring &&
+                            selectedElement.polygon_ring.length >= 3 && (
+                              <div className="grid grid-cols-4 gap-1">
+                                {[
+                                  {
+                                    label: "-10%",
+                                    title: "ย่อขนาดลง 10%",
+                                    action: () => {
+                                      const scaled = scalePolygonRingAroundAnchor(
+                                        selectedElement.polygon_ring!,
+                                        metrics.boxCenterLat,
+                                        metrics.boxCenterLng,
+                                        0.9,
+                                        0.9,
+                                        0
+                                      );
+                                      const c = ringCentroid(scaled);
+                                      updateSelectedElement(
+                                        {
+                                          polygon_ring: scaled,
+                                          center_lat: c.lat,
+                                          center_lng: c.lng,
+                                        },
+                                        true
+                                      );
+                                    },
+                                  },
+                                  {
+                                    label: "+10%",
+                                    title: "ขยายขนาดขึ้น 10%",
+                                    action: () => {
+                                      const scaled = scalePolygonRingAroundAnchor(
+                                        selectedElement.polygon_ring!,
+                                        metrics.boxCenterLat,
+                                        metrics.boxCenterLng,
+                                        1.1,
+                                        1.1,
+                                        0
+                                      );
+                                      const c = ringCentroid(scaled);
+                                      updateSelectedElement(
+                                        {
+                                          polygon_ring: scaled,
+                                          center_lat: c.lat,
+                                          center_lng: c.lng,
+                                        },
+                                        true
+                                      );
+                                    },
+                                  },
+                                  {
+                                    label: "-15°",
+                                    title: "หมุนทวนเข็ม 15°",
+                                    action: () => {
+                                      const rotated = rotatePolygonRingAroundCenter(
+                                        selectedElement.polygon_ring!,
+                                        metrics.boxCenterLat,
+                                        metrics.boxCenterLng,
+                                        -15
+                                      );
+                                      const c = ringCentroid(rotated);
+                                      updateSelectedElement(
+                                        {
+                                          polygon_ring: rotated,
+                                          center_lat: c.lat,
+                                          center_lng: c.lng,
+                                        },
+                                        true
+                                      );
+                                    },
+                                  },
+                                  {
+                                    label: "+15°",
+                                    title: "หมุนตามเข็ม 15°",
+                                    action: () => {
+                                      const rotated = rotatePolygonRingAroundCenter(
+                                        selectedElement.polygon_ring!,
+                                        metrics.boxCenterLat,
+                                        metrics.boxCenterLng,
+                                        15
+                                      );
+                                      const c = ringCentroid(rotated);
+                                      updateSelectedElement(
+                                        {
+                                          polygon_ring: rotated,
+                                          center_lat: c.lat,
+                                          center_lng: c.lng,
+                                        },
+                                        true
+                                      );
+                                    },
+                                  },
+                                ].map((btn) => (
+                                  <button
+                                    key={btn.label}
+                                    type="button"
+                                    title={btn.title}
+                                    onClick={btn.action}
+                                    className="h-7 rounded-md border border-slate-200 bg-slate-50 hover:bg-teal-50 hover:border-teal-300 hover:text-[#0F766E] text-[11px] font-bold text-slate-700 transition-colors cursor-pointer"
+                                  >
+                                    {btn.label}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          <p className="text-[10.5px] text-slate-500 leading-snug">
+                            ลากมุม/ขอบบนแผนที่เพื่อย่อ-ขยายอิสระ (กด Shift ล็อกสัดส่วน) · ดับเบิลคลิกเพื่อดัดจุดมุม
+                          </p>
+                        </div>
+                      );
+                    })()}
 
                     {["parking", "green", "water", "walkway", "tree"].includes(
                       selectedElement.kind
@@ -5116,6 +5367,7 @@ export default function AdminMapPage() {
                     </div>
                   </div>
                 ) : null}
+                </div>
               </div>
             )}
           </div>

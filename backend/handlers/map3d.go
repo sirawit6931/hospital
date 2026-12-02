@@ -418,6 +418,9 @@ func SaveMap3DOverrides(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	if rejectIfVersionLive(c, versionID) {
+		return
+	}
 
 	var payload Map3DOverridesPayload
 	if err := c.ShouldBindJSON(&payload); err != nil {

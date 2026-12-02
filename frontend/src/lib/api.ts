@@ -193,6 +193,16 @@ export interface RouteNodeSummary {
   building_node_id: number | null;
 }
 
+export interface SnappedStartInfo {
+  lat: number;
+  lng: number;
+  user_lat: number;
+  user_lng: number;
+  distance_from_user_m: number;
+  edge_id: number;
+  is_off_path: boolean;
+}
+
 export interface RouteResponse {
   path: [number, number][];
   route_nodes?: RouteNodeSummary[];
@@ -205,6 +215,8 @@ export interface RouteResponse {
   has_indoor_passthrough?: boolean;
   route_edges?: RouteEdgeSummary[];
   closed_notices?: ClosedEdgeNotice[];
+  snapped_start?: SnappedStartInfo;
+  connector_path?: [number, number][];
 }
 
 export interface LoginResponse {

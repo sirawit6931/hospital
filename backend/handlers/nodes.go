@@ -223,6 +223,9 @@ func CreateNode(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	if rejectIfVersionLive(c, versionID) {
+		return
+	}
 
 	var req nodeRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -381,6 +384,9 @@ func UpdateNode(c *gin.Context) {
 			return
 		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch existing node"})
+		return
+	}
+	if rejectIfVersionLive(c, before.VersionID) {
 		return
 	}
 	nodeType, err := normalizeNodeType(req.NodeType, req.IsBuilding)
@@ -619,6 +625,9 @@ func DeleteNode(c *gin.Context) {
 			return
 		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch node"})
+		return
+	}
+	if rejectIfVersionLive(c, before.VersionID) {
 		return
 	}
 

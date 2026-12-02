@@ -24,8 +24,12 @@ import type { MapEdge, MapNode, SurveyTrack } from "@/lib/api";
 import {
   apply3DOverrides,
   bindMapNodesTo3DBuildings,
+  closePolygonRing,
+  computeElementAreaMetrics,
   createRectBuildingRing,
   ringCentroid,
+  rotatePolygonRingAroundCenter,
+  scalePolygonRingAroundAnchor,
   type Building3DOverride,
   type Building3DProps,
   type CustomMapElement,
@@ -40,6 +44,7 @@ import type {
 } from "@/components/maps/AdminMapEditor";
 
 interface Admin3DMapEditorProps {
+  readOnly?: boolean;
   mapViewMode: MapViewMode;
   onChangeMapViewMode: (mode: MapViewMode) => void;
   mode: AdminEditorMode;
@@ -58,6 +63,7 @@ interface Admin3DMapEditorProps {
   onLiveVertexRingChange?: (ring: [number, number][]) => void;
   selectedElement?: CustomMapElement | null;
   onLiveTransformElement?: (patch: Partial<CustomMapElement>) => void;
+  onDoubleClickElement?: () => void;
   isPlacingBlock3D?: boolean;
   ghostBlockTemplate?: {
     width_m: number;
@@ -153,6 +159,7 @@ function lngLatToLocalMeters(
 }
 
 export default function Admin3DMapEditor({
+  readOnly = false,
   mapViewMode,
   onChangeMapViewMode,
   mode,
@@ -172,6 +179,7 @@ export default function Admin3DMapEditor({
   selectedElement = null,
   onSelectElement,
   onLiveTransformElement,
+  onDoubleClickElement,
   isPlacingBlock3D = false,
   ghostBlockTemplate,
   onCancelPlacement3D,
@@ -205,9 +213,11 @@ export default function Admin3DMapEditor({
   const vertexMarkersRef = useRef<maplibregl.Marker[]>([]);
   const walkwayVertexMarkersRef = useRef<maplibregl.Marker[]>([]);
   const elementMarkerRef = useRef<maplibregl.Marker | null>(null);
+  const elementTransformMarkersRef = useRef<maplibregl.Marker[]>([]);
   const onLiveVertexRingChangeRef = useRef(onLiveVertexRingChange);
   const onSelectElementRef = useRef(onSelectElement);
   const onLiveTransformElementRef = useRef(onLiveTransformElement);
+  const onDoubleClickElementRef = useRef(onDoubleClickElement);
   const onSelectBaseElementRef = useRef(onSelectBaseElement);
   const onDeselectAllRef = useRef(onDeselectAll);
   const onDragNodeEndRef = useRef(onDragNodeEnd);
@@ -218,6 +228,7 @@ export default function Admin3DMapEditor({
   const edgesListRef = useRef(edges);
   const overrides3DRef = useRef(overrides3D);
   const lockedIdsRef = useRef(lockedIds);
+  const readOnlyRef = useRef(readOnly);
   const boundBuildingsRef = useRef<ReturnType<typeof bindMapNodesTo3DBuildings> | null>(null);
   const [draggingNodeInfo, setDraggingNodeInfo] = useState<{
     id: number;
@@ -230,6 +241,7 @@ export default function Admin3DMapEditor({
     onSelectElementRef.current = onSelectElement;
     onLiveVertexRingChangeRef.current = onLiveVertexRingChange;
     onLiveTransformElementRef.current = onLiveTransformElement;
+    onDoubleClickElementRef.current = onDoubleClickElement;
     onSelectBaseElementRef.current = onSelectBaseElement;
     onDeselectAllRef.current = onDeselectAll;
     onDragNodeEndRef.current = onDragNodeEnd;
@@ -240,7 +252,9 @@ export default function Admin3DMapEditor({
     edgesListRef.current = edges;
     overrides3DRef.current = overrides3D;
     lockedIdsRef.current = lockedIds;
+    readOnlyRef.current = readOnly;
   }, [
+    readOnly,
     onLiveVertexRingChange,
     onLiveTransformElement,
     onSelectElement,
@@ -421,7 +435,7 @@ export default function Admin3DMapEditor({
       null,
       null,
       (translucentBuildings || mode === "add_node" || mode === "draw_path") &&
-        mode !== "customize_3d",
+      mode !== "customize_3d",
       selectedBuilding3DId ?? null
     );
   }, [
@@ -1205,16 +1219,16 @@ export default function Admin3DMapEditor({
             typeof feat.properties?.name === "string"
               ? feat.properties.name
               : kind === "parking"
-              ? "ลานจอดรถ"
-              : kind === "water"
-              ? "สระน้ำ"
-              : kind === "green"
-              ? "สนามหญ้า"
-              : kind === "tree"
-              ? "ต้นไม้"
-              : kind === "walkway"
-              ? "ทางเชื่อมมีหลังคา"
-              : "ป้ายข้อความ";
+                ? "ลานจอดรถ"
+                : kind === "water"
+                  ? "สระน้ำ"
+                  : kind === "green"
+                    ? "สนามหญ้า"
+                    : kind === "tree"
+                      ? "ต้นไม้"
+                      : kind === "walkway"
+                        ? "ทางเชื่อมมีหลังคา"
+                        : "ป้ายข้อความ";
           if (feat.geometry.type === "Point") {
             const [pLng, pLat] = feat.geometry.coordinates as [number, number];
             return {
@@ -1229,8 +1243,8 @@ export default function Admin3DMapEditor({
             const rawRing = (feat.geometry.coordinates[0] || []) as [number, number][];
             const openRing =
               rawRing.length > 3 &&
-              rawRing[0][0] === rawRing[rawRing.length - 1][0] &&
-              rawRing[0][1] === rawRing[rawRing.length - 1][1]
+                rawRing[0][0] === rawRing[rawRing.length - 1][0] &&
+                rawRing[0][1] === rawRing[rawRing.length - 1][1]
                 ? rawRing.slice(0, -1)
                 : rawRing;
             if (openRing.length < 3) return null;
@@ -1252,18 +1266,18 @@ export default function Admin3DMapEditor({
                 typeof feat.properties?.height === "number"
                   ? feat.properties.height
                   : kind === "tree"
-                  ? 6.5
-                  : kind === "walkway"
-                  ? 4.0
-                  : undefined,
+                    ? 6.5
+                    : kind === "walkway"
+                      ? 4.0
+                      : undefined,
               base_height:
                 typeof feat.properties?.base_height === "number"
                   ? feat.properties.base_height
                   : kind === "tree"
-                  ? 2
-                  : kind === "walkway"
-                  ? 2.6
-                  : undefined,
+                    ? 2
+                    : kind === "walkway"
+                      ? 2.6
+                      : undefined,
               radius_m: kind === "tree" ? 3.5 : undefined,
               color:
                 typeof feat.properties?.color === "string"
@@ -1273,9 +1287,9 @@ export default function Admin3DMapEditor({
                 kind === "tree"
                   ? undefined
                   : openRing.map(([x, y]) => [
-                      Number(x.toFixed(6)),
-                      Number(y.toFixed(6)),
-                    ]),
+                    Number(x.toFixed(6)),
+                    Number(y.toFixed(6)),
+                  ]),
             };
           }
           return null;
@@ -1308,8 +1322,8 @@ export default function Admin3DMapEditor({
             top.layer.id === "trees-3d"
               ? "tree"
               : top.layer.id === "walkways-3d"
-              ? "walkway"
-              : "label";
+                ? "walkway"
+                : "label";
           if (selectElementHit(top, kind)) return;
         }
 
@@ -1381,8 +1395,8 @@ export default function Admin3DMapEditor({
             top.layer.id === "parking-fill"
               ? "parking"
               : top.layer.id === "water-fill"
-              ? "water"
-              : "green";
+                ? "water"
+                : "green";
           if (selectElementHit(top, kind)) return;
         }
 
@@ -1475,16 +1489,35 @@ export default function Admin3DMapEditor({
               ...(polygonRing ? { polygon_ring: polygonRing } : {}),
               ...(kind === "tree"
                 ? {
-                    height: Number(properties.height ?? 6.5),
-                    base_height: Number(properties.base_height ?? 2),
-                    color: String(properties.color ?? "#4D9A3D"),
-                  }
+                  height: Number(properties.height ?? 6.5),
+                  base_height: Number(properties.base_height ?? 2),
+                  color: String(properties.color ?? "#4D9A3D"),
+                }
                 : {}),
             });
             return;
           }
         }
         onMapClickRef.current(e.lngLat.lat, e.lngLat.lng);
+      }
+    });
+
+    // Double-click any editable area element (parking/green/water/walkway/tree) to immediately enter Polygon Vertex Edit
+    map.on("dblclick", (e) => {
+      if (readOnlyRef.current) return;
+      const m = modeRef.current;
+      if (m !== "select" && m !== "customize_3d") return;
+      if (isDrawingWalkwayRef.current || isPlacingBlock3DRef.current) return;
+
+      const elementHits = map.queryRenderedFeatures(e.point, {
+        layers: [
+          "walkways-3d",
+          ...Object.keys(EDITABLE_MAP_ELEMENT_LAYERS),
+        ],
+      });
+      if (elementHits.length > 0) {
+        e.preventDefault();
+        onDoubleClickElementRef.current?.();
       }
     });
 
@@ -1669,9 +1702,10 @@ export default function Admin3DMapEditor({
 
   // Interactive 3D Transform Handles (Move + 4 Edge Resize + Rotate) in Select & 3D Studio modes
   const selectedIdForHandles =
+    !readOnly &&
     (mode === "customize_3d" || mode === "select") &&
-    !isPlacingBlock3D &&
-    !editVertices3D
+      !isPlacingBlock3D &&
+      !editVertices3D
       ? selected3D?.id ?? null
       : null;
 
@@ -1768,20 +1802,20 @@ export default function Admin3DMapEditor({
           features: currentBound.features.map((f) =>
             f.properties.id === snap.id
               ? {
-                  ...f,
-                  properties: {
-                    ...f.properties,
-                    center_lat,
-                    center_lng,
-                    width_m,
-                    depth_m,
-                    angle_deg,
-                  },
-                  geometry: {
-                    type: "Polygon",
-                    coordinates: [nextRing],
-                  },
-                }
+                ...f,
+                properties: {
+                  ...f.properties,
+                  center_lat,
+                  center_lng,
+                  width_m,
+                  depth_m,
+                  angle_deg,
+                },
+                geometry: {
+                  type: "Polygon",
+                  coordinates: [nextRing],
+                },
+              }
               : f
           ),
         } as unknown as GeoJSON.FeatureCollection);
@@ -1796,12 +1830,12 @@ export default function Admin3DMapEditor({
           features: currentBound.labelFeatures.map((f) =>
             f.properties.id === snap.id
               ? {
-                  ...f,
-                  geometry: {
-                    type: "Point",
-                    coordinates: [center_lng, center_lat],
-                  },
-                }
+                ...f,
+                geometry: {
+                  type: "Point",
+                  coordinates: [center_lng, center_lat],
+                },
+              }
               : f
           ),
         } as unknown as GeoJSON.FeatureCollection);
@@ -2205,6 +2239,7 @@ export default function Admin3DMapEditor({
     vertexMarkersRef.current = [];
 
     if (
+      readOnly ||
       !map ||
       !mapReady ||
       (mode !== "customize_3d" && mode !== "select") ||
@@ -2269,9 +2304,9 @@ export default function Admin3DMapEditor({
                   features: currentBound.features.map((f) =>
                     f.properties.id === selBldg.id
                       ? {
-                          ...f,
-                          geometry: { type: "Polygon", coordinates: [closed] },
-                        }
+                        ...f,
+                        geometry: { type: "Polygon", coordinates: [closed] },
+                      }
                       : f
                   ),
                 } as unknown as GeoJSON.FeatureCollection);
@@ -2298,9 +2333,9 @@ export default function Admin3DMapEditor({
                       features: fc.features.map((f) =>
                         f.properties?.id === selEl.id
                           ? {
-                              ...f,
-                              geometry: { type: "Polygon", coordinates: [closed] },
-                            }
+                            ...f,
+                            geometry: { type: "Polygon", coordinates: [closed] },
+                          }
                           : f
                       ),
                     } as unknown as GeoJSON.FeatureCollection);
@@ -2385,13 +2420,15 @@ export default function Admin3DMapEditor({
       for (const m of vertexMarkersRef.current) m.remove();
       vertexMarkersRef.current = [];
     };
-  }, [mapReady, mode, editVertices3D, activeVertexRing]);
+  }, [mapReady, mode, editVertices3D, activeVertexRing, readOnly]);
 
-  // Draggable Center Move Handle for Selected Custom Campus Element (parking/green/water/walkway/tree/label)
+  // Free Transform Box Handles (4 Corners + 4 Edges + Rotate + Move) for Selected Campus Element
+  // Zero-lag: pointermove updates MapLibre GeoJSON & handle markers purely via requestAnimationFrame; commits ONCE on pointerup.
   const selectedElementId =
+    !readOnly &&
     (mode === "customize_3d" || mode === "select") &&
-    !editVertices3D &&
-    selectedElement
+      !editVertices3D &&
+      selectedElement
       ? selectedElement.id
       : null;
   const selectedElementRef = useRef(selectedElement);
@@ -2403,159 +2440,556 @@ export default function Admin3DMapEditor({
     const map = mapRef.current;
     elementMarkerRef.current?.remove();
     elementMarkerRef.current = null;
+    for (const m of elementTransformMarkersRef.current) m.remove();
+    elementTransformMarkersRef.current = [];
+
+    const guideSrc = map?.getSource("transformGuides") as
+      | maplibregl.GeoJSONSource
+      | undefined;
+
     if (!map || !mapReady || !selectedElementId || !selectedElementRef.current) {
+      if (!selected3DRef.current) {
+        guideSrc?.setData(EMPTY_FC);
+      }
       return;
     }
 
     const canvas = map.getCanvas();
-    const el = document.createElement("div");
-    el.title = "ลากเพื่อย้ายตำแหน่งองค์ประกอบบนแผนที่";
-    el.style.width = "30px";
-    el.style.height = "30px";
-    el.style.touchAction = "none";
-    el.className = "flex items-center justify-center select-none";
-    el.innerHTML = `<div style="width:30px;height:30px;border-radius:9999px;background:#0F766E;border:2.5px solid #FFFFFF;box-shadow:0 3px 10px rgba(15,23,42,0.45);display:flex;align-items:center;justify-content:center;cursor:move;"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="5 9 2 12 5 15"/><polyline points="9 5 12 2 15 5"/><polyline points="15 19 12 22 9 19"/><polyline points="19 9 22 12 19 15"/><line x1="2" y1="12" x2="22" y2="12"/><line x1="12" y1="2" x2="12" y2="22"/></svg></div>`;
+    const initialEl = selectedElementRef.current;
+    const isAreaElement = ["parking", "green", "water", "walkway", "tree"].includes(
+      initialEl.kind
+    );
 
-    el.addEventListener("pointerdown", (ev) => {
-      const snap = selectedElementRef.current;
-      if (!snap) return;
-      if (lockedIdsRef.current?.has(snap.id)) return;
-      ev.stopPropagation();
-      ev.preventDefault();
-      const rect = canvas.getBoundingClientRect();
-      const startLL = map.unproject([ev.clientX - rect.left, ev.clientY - rect.top]);
-      map.dragPan.disable();
-      map.dragRotate.disable();
+    const getSourceKeyForKind = (kind: CustomMapElement["kind"]) =>
+      kind === "parking"
+        ? "parking"
+        : kind === "green"
+          ? "greens"
+          : kind === "water"
+            ? "water"
+            : kind === "walkway"
+              ? "walkways"
+              : kind === "tree"
+                ? "trees"
+                : "entrances";
 
-      let latestPatch: Partial<CustomMapElement> | null = null;
-      let rafId: number | null = null;
+    // Helper: compute world [lng, lat] of local offset (u, v) in meters around (cLat, cLng) rotated by angleDeg
+    const localToLngLat = (
+      cLat: number,
+      cLng: number,
+      u: number,
+      v: number,
+      angleDeg: number
+    ): [number, number] => {
+      const mPerLat = 111320;
+      const mPerLng = Math.max(1, 111320 * Math.cos((cLat * Math.PI) / 180));
+      const rad = (angleDeg * Math.PI) / 180;
+      const cosA = Math.cos(rad);
+      const sinA = Math.sin(rad);
+      const east = u * cosA - v * sinA;
+      const north = u * sinA + v * cosA;
+      return [cLng + east / mPerLng, cLat + north / mPerLat];
+    };
 
-      const onMove = (me: PointerEvent) => {
-        me.preventDefault();
-        const r = canvas.getBoundingClientRect();
-        const currLL = map.unproject([me.clientX - r.left, me.clientY - r.top]);
-        const dLng = currLL.lng - startLL.lng;
-        const dLat = currLL.lat - startLL.lat;
-        const patch: Partial<CustomMapElement> = {
-          center_lat: Number((snap.center_lat + dLat).toFixed(6)),
-          center_lng: Number((snap.center_lng + dLng).toFixed(6)),
+    const computeHandlePositions = (el: CustomMapElement) => {
+      const metrics = computeElementAreaMetrics(el);
+      const { boxCenterLat, boxCenterLng, widthM, depthM, angleDeg } = metrics;
+      const hw = widthM * 0.5;
+      const hd = depthM * 0.5;
+      const rotStemM = Math.max(5.5, Math.min(12, hd * 0.35));
+
+      const nw = localToLngLat(boxCenterLat, boxCenterLng, -hw, hd, angleDeg);
+      const ne = localToLngLat(boxCenterLat, boxCenterLng, hw, hd, angleDeg);
+      const se = localToLngLat(boxCenterLat, boxCenterLng, hw, -hd, angleDeg);
+      const sw = localToLngLat(boxCenterLat, boxCenterLng, -hw, -hd, angleDeg);
+      const n = localToLngLat(boxCenterLat, boxCenterLng, 0, hd, angleDeg);
+      const s = localToLngLat(boxCenterLat, boxCenterLng, 0, -hd, angleDeg);
+      const e = localToLngLat(boxCenterLat, boxCenterLng, hw, 0, angleDeg);
+      const w = localToLngLat(boxCenterLat, boxCenterLng, -hw, 0, angleDeg);
+      const rot = localToLngLat(
+        boxCenterLat,
+        boxCenterLng,
+        0,
+        hd + rotStemM,
+        angleDeg
+      );
+      const center: [number, number] = [el.center_lng, el.center_lat];
+
+      return {
+        metrics,
+        center,
+        nw,
+        ne,
+        se,
+        sw,
+        n,
+        s,
+        e,
+        w,
+        rot,
+      };
+    };
+
+    const syncGuidesAndHandles = (
+      el: CustomMapElement,
+      markersByKey: Record<string, maplibregl.Marker>
+    ) => {
+      const pos = computeHandlePositions(el);
+      markersByKey.move?.setLngLat(pos.center);
+      if (!isAreaElement) return;
+      markersByKey.nw?.setLngLat(pos.nw);
+      markersByKey.ne?.setLngLat(pos.ne);
+      markersByKey.se?.setLngLat(pos.se);
+      markersByKey.sw?.setLngLat(pos.sw);
+      markersByKey.n?.setLngLat(pos.n);
+      markersByKey.s?.setLngLat(pos.s);
+      markersByKey.e?.setLngLat(pos.e);
+      markersByKey.w?.setLngLat(pos.w);
+      markersByKey.rotate?.setLngLat(pos.rot);
+
+      guideSrc?.setData({
+        type: "FeatureCollection",
+        features: [
+          {
+            type: "Feature",
+            properties: {},
+            geometry: {
+              type: "LineString",
+              coordinates: [pos.nw, pos.ne, pos.se, pos.sw, pos.nw],
+            },
+          },
+          {
+            type: "Feature",
+            properties: {},
+            geometry: {
+              type: "LineString",
+              coordinates: [pos.n, pos.rot],
+            },
+          },
+        ],
+      });
+    };
+
+    const previewElementOnMap = (
+      snap: CustomMapElement,
+      patch: Partial<CustomMapElement>
+    ) => {
+      const nextEl: CustomMapElement = { ...snap, ...patch };
+      syncGuidesAndHandles(nextEl, markersByKey);
+
+      const eff = effectiveDatasetRef.current;
+      if (!eff) return;
+      const srcKey = getSourceKeyForKind(snap.kind);
+      const src = map.getSource(srcKey) as maplibregl.GeoJSONSource | undefined;
+      const fc = eff[srcKey] as GeoJSON.FeatureCollection | undefined;
+      if (!src || !fc?.features) return;
+
+      const nextRingCoords: number[][] | null =
+        nextEl.polygon_ring && nextEl.polygon_ring.length >= 3
+          ? closePolygonRing(nextEl.polygon_ring)
+          : snap.kind === "tree"
+            ? (() => {
+                const r = Math.max(1, nextEl.radius_m ?? 3.5);
+                const mLat = 111320;
+                const mLng = Math.max(
+                  1,
+                  111320 * Math.cos((nextEl.center_lat * Math.PI) / 180)
+                );
+                const pts: number[][] = [];
+                for (let i = 0; i <= 12; i++) {
+                  const a = (i / 12) * Math.PI * 2;
+                  pts.push([
+                    nextEl.center_lng + (Math.cos(a) * r) / mLng,
+                    nextEl.center_lat + (Math.sin(a) * r) / mLat,
+                  ]);
+                }
+                return pts;
+              })()
+            : snap.kind === "label"
+              ? null
+              : createRectBuildingRing(
+                  nextEl.center_lat,
+                  nextEl.center_lng,
+                  nextEl.width_m ?? 26,
+                  nextEl.depth_m ?? 16,
+                  nextEl.angle_deg ?? -24
+                );
+
+      src.setData({
+        type: "FeatureCollection",
+        features: fc.features.map((f) => {
+          if (f.properties?.id !== snap.id) return f;
+          if (f.geometry.type === "Point") {
+            return {
+              ...f,
+              geometry: {
+                type: "Point",
+                coordinates: [nextEl.center_lng, nextEl.center_lat],
+              },
+            };
+          }
+          if (f.geometry.type === "Polygon" && nextRingCoords) {
+            return {
+              ...f,
+              geometry: {
+                type: "Polygon",
+                coordinates: [nextRingCoords],
+              },
+            };
+          }
+          return f;
+        }),
+      });
+    };
+
+    const markersByKey: Record<string, maplibregl.Marker> = {};
+    const initialPos = computeHandlePositions(initialEl);
+
+    type TransformHandleKind =
+      | "move"
+      | "nw"
+      | "ne"
+      | "se"
+      | "sw"
+      | "n"
+      | "s"
+      | "e"
+      | "w"
+      | "rotate";
+
+    const attachTransformDrag = (
+      domEl: HTMLDivElement,
+      handleKind: TransformHandleKind
+    ) => {
+      domEl.addEventListener("pointerdown", (ev) => {
+        const snap = selectedElementRef.current;
+        if (!snap) return;
+        if (lockedIdsRef.current?.has(snap.id)) return;
+        ev.stopPropagation();
+        ev.preventDefault();
+
+        const rect = canvas.getBoundingClientRect();
+        const startLL = map.unproject([
+          ev.clientX - rect.left,
+          ev.clientY - rect.top,
+        ]);
+        const startPos = computeHandlePositions(snap);
+        const { boxCenterLat, boxCenterLng, widthM, depthM, angleDeg } =
+          startPos.metrics;
+        const mPerLat = 111320;
+        const mPerLng = Math.max(
+          1,
+          111320 * Math.cos((boxCenterLat * Math.PI) / 180)
+        );
+        const rad = (angleDeg * Math.PI) / 180;
+        const cosA = Math.cos(rad);
+        const sinA = Math.sin(rad);
+
+        // Anchor point (opposite corner/edge) in world [lng, lat] for scale/stretch handles
+        const anchorMap: Record<string, [number, number]> = {
+          nw: startPos.se,
+          ne: startPos.sw,
+          se: startPos.nw,
+          sw: startPos.ne,
+          n: startPos.s,
+          s: startPos.n,
+          e: startPos.w,
+          w: startPos.e,
         };
-        if (snap.polygon_ring && snap.polygon_ring.length >= 3) {
-          patch.polygon_ring = snap.polygon_ring.map(([pLng, pLat]) => [
-            Number((pLng + dLng).toFixed(6)),
-            Number((pLat + dLat).toFixed(6)),
-          ]);
-        }
-        latestPatch = patch;
-        if (rafId === null) {
-          rafId = window.requestAnimationFrame(() => {
-            rafId = null;
-            if (!latestPatch) return;
-            elementMarkerRef.current?.setLngLat([
-              latestPatch.center_lng ?? snap.center_lng,
-              latestPatch.center_lat ?? snap.center_lat,
-            ]);
-            const eff = effectiveDatasetRef.current;
-            if (!eff) return;
-            const srcKey =
-              snap.kind === "parking"
-                ? "parking"
-                : snap.kind === "green"
-                  ? "greens"
-                  : snap.kind === "water"
-                    ? "water"
-                    : snap.kind === "walkway"
-                      ? "walkways"
-                      : snap.kind === "tree"
-                        ? "trees"
-                        : "entrances";
-            const src = map.getSource(srcKey) as
-              | maplibregl.GeoJSONSource
-              | undefined;
-            const fc = eff[srcKey] as GeoJSON.FeatureCollection | undefined;
-            if (src && fc?.features) {
-              const pDLat = (latestPatch.center_lat ?? snap.center_lat) - snap.center_lat;
-              const pDLng = (latestPatch.center_lng ?? snap.center_lng) - snap.center_lng;
-              src.setData({
-                type: "FeatureCollection",
-                features: fc.features.map((f) => {
-                  if (f.properties?.id !== snap.id) return f;
-                  if (f.geometry.type === "Point") {
-                    return {
-                      ...f,
-                      geometry: {
-                        type: "Point",
-                        coordinates: [
-                          latestPatch!.center_lng ?? snap.center_lng,
-                          latestPatch!.center_lat ?? snap.center_lat,
-                        ],
-                      },
-                    };
-                  }
-                  if (f.geometry.type === "Polygon") {
-                    const ring0 = f.geometry.coordinates[0] || [];
-                    return {
-                      ...f,
-                      geometry: {
-                        type: "Polygon",
-                        coordinates: [
-                          ring0.map(([lng, lat]) => [lng + pDLng, lat + pDLat]),
-                        ],
-                      },
-                    };
-                  }
-                  return f;
-                }),
-              });
-            }
-          });
-        }
-      };
-      const onUp = () => {
-        window.removeEventListener("pointermove", onMove);
-        window.removeEventListener("pointerup", onUp);
-        window.removeEventListener("pointercancel", onUp);
-        if (rafId !== null) {
-          window.cancelAnimationFrame(rafId);
-          rafId = null;
-        }
-        map.dragPan.enable();
-        map.dragRotate.enable();
-        if (latestPatch) {
-          onBeginTransform3DRef.current?.();
-          onLiveTransformElementRef.current?.(latestPatch);
-        }
-      };
-      window.addEventListener("pointermove", onMove, { passive: false });
-      window.addEventListener("pointerup", onUp);
-      window.addEventListener("pointercancel", onUp);
-    });
-    el.addEventListener("click", (ev) => ev.stopPropagation());
+        const anchorLngLat = anchorMap[handleKind] ?? [
+          boxCenterLng,
+          boxCenterLat,
+        ];
+        const startRotateAngleRad = Math.atan2(
+          (startLL.lat - boxCenterLat) * mPerLat,
+          (startLL.lng - boxCenterLng) * mPerLng
+        );
 
-    elementMarkerRef.current = new maplibregl.Marker({
-      element: el,
+        map.dragPan.disable();
+        map.dragRotate.disable();
+
+        let latestPatch: Partial<CustomMapElement> | null = null;
+        let rafId: number | null = null;
+
+        const onMove = (me: PointerEvent) => {
+          me.preventDefault();
+          const r = canvas.getBoundingClientRect();
+          const currLL = map.unproject([
+            me.clientX - r.left,
+            me.clientY - r.top,
+          ]);
+
+          let patch: Partial<CustomMapElement> | null = null;
+
+          if (handleKind === "move") {
+            const dLng = currLL.lng - startLL.lng;
+            const dLat = currLL.lat - startLL.lat;
+            patch = {
+              center_lat: Number((snap.center_lat + dLat).toFixed(6)),
+              center_lng: Number((snap.center_lng + dLng).toFixed(6)),
+            };
+            if (snap.polygon_ring && snap.polygon_ring.length >= 3) {
+              patch.polygon_ring = snap.polygon_ring.map(([pLng, pLat]) => [
+                Number((pLng + dLng).toFixed(6)),
+                Number((pLat + dLat).toFixed(6)),
+              ]);
+            }
+          } else if (handleKind === "rotate") {
+            const currAngleRad = Math.atan2(
+              (currLL.lat - boxCenterLat) * mPerLat,
+              (currLL.lng - boxCenterLng) * mPerLng
+            );
+            let deltaDeg =
+              ((currAngleRad - startRotateAngleRad) * 180) / Math.PI;
+            if (me.shiftKey) {
+              deltaDeg = Math.round(deltaDeg / 15) * 15;
+            }
+            if (snap.polygon_ring && snap.polygon_ring.length >= 3) {
+              const rotated = rotatePolygonRingAroundCenter(
+                snap.polygon_ring,
+                boxCenterLat,
+                boxCenterLng,
+                deltaDeg
+              );
+              const nextCenter = ringCentroid(rotated);
+              patch = {
+                polygon_ring: rotated,
+                center_lat: nextCenter.lat,
+                center_lng: nextCenter.lng,
+              };
+            } else {
+              const nextAngle = Number(
+                ((snap.angle_deg ?? -24) + deltaDeg).toFixed(1)
+              );
+              patch = { angle_deg: nextAngle };
+            }
+          } else {
+            // Corner or Edge scale/stretch relative to opposite anchor
+            const dxFromAnchor = (currLL.lng - anchorLngLat[0]) * mPerLng;
+            const dyFromAnchor = (currLL.lat - anchorLngLat[1]) * mPerLat;
+            const localU = dxFromAnchor * cosA + dyFromAnchor * sinA;
+            const localV = -dxFromAnchor * sinA + dyFromAnchor * cosA;
+
+            const isEast =
+              handleKind === "ne" || handleKind === "se" || handleKind === "e";
+            const isWest =
+              handleKind === "nw" || handleKind === "sw" || handleKind === "w";
+            const isNorth =
+              handleKind === "nw" || handleKind === "ne" || handleKind === "n";
+            const isSouth =
+              handleKind === "sw" || handleKind === "se" || handleKind === "s";
+
+            const signedW = isEast ? localU : isWest ? -localU : widthM;
+            const signedD = isNorth ? localV : isSouth ? -localV : depthM;
+
+            let nextW = Math.max(2, Math.min(260, signedW));
+            let nextD = Math.max(2, Math.min(260, signedD));
+
+            let scaleX = isEast || isWest ? nextW / Math.max(1, widthM) : 1;
+            let scaleY = isNorth || isSouth ? nextD / Math.max(1, depthM) : 1;
+
+            // Hold Shift on corner handles to lock aspect ratio uniformly
+            if (me.shiftKey && (isEast || isWest) && (isNorth || isSouth)) {
+              const uniform = Math.max(scaleX, scaleY);
+              scaleX = uniform;
+              scaleY = uniform;
+              nextW = Math.max(2, Math.min(260, widthM * uniform));
+              nextD = Math.max(2, Math.min(260, depthM * uniform));
+            }
+
+            if (snap.polygon_ring && snap.polygon_ring.length >= 3) {
+              const scaledRing = scalePolygonRingAroundAnchor(
+                snap.polygon_ring,
+                anchorLngLat[1],
+                anchorLngLat[0],
+                scaleX,
+                scaleY,
+                angleDeg
+              );
+              const nextCenter = ringCentroid(scaledRing);
+              patch = {
+                polygon_ring: scaledRing,
+                center_lat: nextCenter.lat,
+                center_lng: nextCenter.lng,
+              };
+            } else if (snap.kind === "tree") {
+              const nextRadius = Number(
+                Math.max(1, Math.min(25, Math.max(nextW, nextD) * 0.5)).toFixed(1)
+              );
+              patch = { radius_m: nextRadius };
+            } else {
+              // Rectangle: keep anchor fixed by shifting center by half the delta along local axes
+              const deltaU = isEast
+                ? (nextW - widthM) * 0.5
+                : isWest
+                  ? -(nextW - widthM) * 0.5
+                  : 0;
+              const deltaV = isNorth
+                ? (nextD - depthM) * 0.5
+                : isSouth
+                  ? -(nextD - depthM) * 0.5
+                  : 0;
+              const [newCenterLng, newCenterLat] = localToLngLat(
+                boxCenterLat,
+                boxCenterLng,
+                deltaU,
+                deltaV,
+                angleDeg
+              );
+              patch = {
+                width_m: Number(nextW.toFixed(1)),
+                depth_m: Number(nextD.toFixed(1)),
+                center_lat: Number(newCenterLat.toFixed(6)),
+                center_lng: Number(newCenterLng.toFixed(6)),
+              };
+            }
+          }
+
+          if (!patch) return;
+          latestPatch = patch;
+          if (rafId === null) {
+            rafId = window.requestAnimationFrame(() => {
+              rafId = null;
+              if (!latestPatch) return;
+              previewElementOnMap(snap, latestPatch);
+            });
+          }
+        };
+
+        const onUp = () => {
+          window.removeEventListener("pointermove", onMove);
+          window.removeEventListener("pointerup", onUp);
+          window.removeEventListener("pointercancel", onUp);
+          if (rafId !== null) {
+            window.cancelAnimationFrame(rafId);
+            rafId = null;
+          }
+          map.dragPan.enable();
+          map.dragRotate.enable();
+          if (latestPatch) {
+            onBeginTransform3DRef.current?.();
+            onLiveTransformElementRef.current?.(latestPatch);
+          }
+        };
+
+        window.addEventListener("pointermove", onMove, { passive: false });
+        window.addEventListener("pointerup", onUp);
+        window.addEventListener("pointercancel", onUp);
+      });
+      domEl.addEventListener("click", (ev) => ev.stopPropagation());
+    };
+
+    // 1. Center Move Handle (double-click enters Polygon Vertex Edit for area elements)
+    const moveEl = document.createElement("div");
+    moveEl.title = isAreaElement
+      ? "ลากเพื่อย้ายตำแหน่ง · ดับเบิลคลิกเพื่อดัดจุดมุม (Polygon)"
+      : "ลากเพื่อย้ายตำแหน่งองค์ประกอบบนแผนที่";
+    moveEl.style.width = "30px";
+    moveEl.style.height = "30px";
+    moveEl.style.touchAction = "none";
+    moveEl.className = "flex items-center justify-center select-none";
+    moveEl.innerHTML = `<div style="width:30px;height:30px;border-radius:9999px;background:#0F766E;border:2.5px solid #FFFFFF;box-shadow:0 3px 10px rgba(15,23,42,0.45);display:flex;align-items:center;justify-content:center;cursor:move;"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="5 9 2 12 5 15"/><polyline points="9 5 12 2 15 5"/><polyline points="15 19 12 22 9 19"/><polyline points="19 9 22 12 19 15"/><line x1="2" y1="12" x2="22" y2="12"/><line x1="12" y1="2" x2="12" y2="22"/></svg></div>`;
+    attachTransformDrag(moveEl, "move");
+    if (isAreaElement) {
+      moveEl.addEventListener("dblclick", (ev) => {
+        ev.stopPropagation();
+        ev.preventDefault();
+        onDoubleClickElementRef.current?.();
+      });
+    }
+    const moveMarker = new maplibregl.Marker({
+      element: moveEl,
       anchor: "center",
     })
-      .setLngLat([
-        selectedElementRef.current.center_lng,
-        selectedElementRef.current.center_lat,
-      ])
+      .setLngLat(initialPos.center)
       .addTo(map);
+    elementMarkerRef.current = moveMarker;
+    markersByKey.move = moveMarker;
+
+    // 2. Free Transform Box Handles for Area Elements (4 Corners + 4 Edges + Rotate)
+    if (isAreaElement) {
+      const cornerSpecs: Array<{
+        key: "nw" | "ne" | "se" | "sw";
+        pos: [number, number];
+        cursor: string;
+      }> = [
+        { key: "nw", pos: initialPos.nw, cursor: "nwse-resize" },
+        { key: "ne", pos: initialPos.ne, cursor: "nesw-resize" },
+        { key: "se", pos: initialPos.se, cursor: "nwse-resize" },
+        { key: "sw", pos: initialPos.sw, cursor: "nesw-resize" },
+      ];
+      for (const spec of cornerSpecs) {
+        const hEl = document.createElement("div");
+        hEl.title = "ลากมุมเพื่อย่อ-ขยายอิสระ (กด Shift ค้างเพื่อล็อกสัดส่วน)";
+        hEl.style.width = "16px";
+        hEl.style.height = "16px";
+        hEl.style.touchAction = "none";
+        hEl.style.cursor = spec.cursor;
+        hEl.className = "flex items-center justify-center select-none";
+        hEl.innerHTML = `<div style="width:12px;height:12px;border-radius:3px;background:#FFFFFF;border:2.5px solid #0F766E;box-shadow:0 2px 6px rgba(15,23,42,0.38);"></div>`;
+        attachTransformDrag(hEl, spec.key);
+        const mk = new maplibregl.Marker({ element: hEl, anchor: "center" })
+          .setLngLat(spec.pos)
+          .addTo(map);
+        markersByKey[spec.key] = mk;
+        elementTransformMarkersRef.current.push(mk);
+      }
+
+      const edgeSpecs: Array<{
+        key: "n" | "s" | "e" | "w";
+        pos: [number, number];
+        cursor: string;
+      }> = [
+        { key: "n", pos: initialPos.n, cursor: "ns-resize" },
+        { key: "s", pos: initialPos.s, cursor: "ns-resize" },
+        { key: "e", pos: initialPos.e, cursor: "ew-resize" },
+        { key: "w", pos: initialPos.w, cursor: "ew-resize" },
+      ];
+      for (const spec of edgeSpecs) {
+        const hEl = document.createElement("div");
+        hEl.title = "ลากขอบเพื่อยืด-หดเฉพาะด้านนี้";
+        hEl.style.width = "14px";
+        hEl.style.height = "14px";
+        hEl.style.touchAction = "none";
+        hEl.style.cursor = spec.cursor;
+        hEl.className = "flex items-center justify-center select-none";
+        hEl.innerHTML = `<div style="width:10px;height:10px;border-radius:9999px;background:#FFFFFF;border:2px solid #0284C7;box-shadow:0 2px 5px rgba(15,23,42,0.32);"></div>`;
+        attachTransformDrag(hEl, spec.key);
+        const mk = new maplibregl.Marker({ element: hEl, anchor: "center" })
+          .setLngLat(spec.pos)
+          .addTo(map);
+        markersByKey[spec.key] = mk;
+        elementTransformMarkersRef.current.push(mk);
+      }
+
+      const rotEl = document.createElement("div");
+      rotEl.title = "ลากเพื่อหมุนองศา (กด Shift ค้าง = หมุนทีละ 15°)";
+      rotEl.style.width = "24px";
+      rotEl.style.height = "24px";
+      rotEl.style.touchAction = "none";
+      rotEl.style.cursor = "grab";
+      rotEl.className = "flex items-center justify-center select-none";
+      rotEl.innerHTML = `<div style="width:22px;height:22px;border-radius:9999px;background:#059669;border:2px solid #FFFFFF;box-shadow:0 2px 8px rgba(15,23,42,0.4);display:flex;align-items:center;justify-content:center;"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg></div>`;
+      attachTransformDrag(rotEl, "rotate");
+      const rotMk = new maplibregl.Marker({ element: rotEl, anchor: "center" })
+        .setLngLat(initialPos.rot)
+        .addTo(map);
+      markersByKey.rotate = rotMk;
+      elementTransformMarkersRef.current.push(rotMk);
+
+      syncGuidesAndHandles(initialEl, markersByKey);
+    }
 
     return () => {
       elementMarkerRef.current?.remove();
       elementMarkerRef.current = null;
+      for (const m of elementTransformMarkersRef.current) m.remove();
+      elementTransformMarkersRef.current = [];
+      if (!selected3DRef.current) {
+        guideSrc?.setData(EMPTY_FC);
+      }
     };
-  }, [selectedElementId, mapReady]);
-
-  useEffect(() => {
-    if (elementMarkerRef.current && selectedElement) {
-      elementMarkerRef.current.setLngLat([
-        selectedElement.center_lng,
-        selectedElement.center_lat,
-      ]);
-    }
-  }, [selectedElement]);
+  }, [selectedElementId, selectedElement, mapReady]);
 
   // Sync Admin Edges GeoJSON
   useEffect(() => {
@@ -2723,7 +3157,7 @@ export default function Admin3DMapEditor({
     for (const m of walkwayVertexMarkersRef.current) m.remove();
     walkwayVertexMarkersRef.current = [];
 
-    if (!map || !mapReady || !selectedWalkway || selectedWalkway.coordinates.length < 2) {
+    if (readOnly || !map || !mapReady || !selectedWalkway || selectedWalkway.coordinates.length < 2) {
       return;
     }
 
@@ -2733,9 +3167,8 @@ export default function Admin3DMapEditor({
     // 1. Draggable Orange Vertex Handles (right-click to remove bend if > 2 points)
     coords.forEach(([vLng, vLat], idx) => {
       const el = document.createElement("div");
-      el.title = `จุดที่ ${idx + 1} — ลากเพื่อดัดเส้นส้ม${
-        coords.length > 2 ? " (คลิกขวาเพื่อลบจุดนี้)" : ""
-      }`;
+      el.title = `จุดที่ ${idx + 1} — ลากเพื่อดัดเส้นส้ม${coords.length > 2 ? " (คลิกขวาเพื่อลบจุดนี้)" : ""
+        }`;
       el.style.width = "18px";
       el.style.height = "18px";
       el.style.touchAction = "none";
@@ -2821,7 +3254,7 @@ export default function Admin3DMapEditor({
       for (const m of walkwayVertexMarkersRef.current) m.remove();
       walkwayVertexMarkersRef.current = [];
     };
-  }, [selectedWalkway, mapReady]);
+  }, [selectedWalkway, mapReady, readOnly]);
 
   // Sync Interactive Admin Node Markers (clickable + smooth Drag & Drop in add_node mode!)
   useEffect(() => {
@@ -2836,7 +3269,9 @@ export default function Admin3DMapEditor({
 
     const canvas = map.getCanvas();
     const canDragNodes =
-      (mode === "select" || mode === "add_node") && !isDrawingWalkway;
+      !readOnly &&
+      (mode === "select" || mode === "add_node") &&
+      !isDrawingWalkway;
 
     for (const node of nodes) {
       const isSelectedSource = selectedSourceNodeId === node.id;
@@ -2864,24 +3299,20 @@ export default function Admin3DMapEditor({
         elevator: "ลิฟต์",
         stairs: "บันได",
       };
-      el.title = `#${node.id} ${node.name || (node.is_building ? "อาคาร" : "จุดแยกทางเดิน")}${
-        node.floor ? ` · ชั้น ${node.floor}` : ""
-      }${node.building_node_id ? ` · อาคาร #${node.building_node_id}` : ""}${
-        nodeTypeLabel[node.node_type || ""] ? ` · ${nodeTypeLabel[node.node_type || ""]}` : ""
-      }${canDragNodes ? " (ลากเพื่อย้ายตำแหน่ง / คลิกเพื่อแก้ไข)" : ""}`;
+      el.title = `#${node.id} ${node.name || (node.is_building ? "อาคาร" : "จุดแยกทางเดิน")}${node.floor ? ` · ชั้น ${node.floor}` : ""
+        }${node.building_node_id ? ` · อาคาร #${node.building_node_id}` : ""}${nodeTypeLabel[node.node_type || ""] ? ` · ${nodeTypeLabel[node.node_type || ""]}` : ""
+        }${canDragNodes ? " (ลากเพื่อย้ายตำแหน่ง / คลิกเพื่อแก้ไข)" : ""}`;
       el.style.width = `${size}px`;
       el.style.height = `${size}px`;
       if (canDragNodes) {
         el.style.touchAction = "none";
       }
-      el.className = `relative flex items-center justify-center ${
-        canDragNodes ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"
-      }`;
+      el.className = `relative flex items-center justify-center ${canDragNodes ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"
+        }`;
       el.innerHTML = `
-        ${
-          isSelectedSource
-            ? `<span style="position:absolute;inset:-6px;border-radius:9999px;border:3px solid #F59E0B;opacity:0.9;"></span>`
-            : ""
+        ${isSelectedSource
+          ? `<span style="position:absolute;inset:-6px;border-radius:9999px;border:3px solid #F59E0B;opacity:0.9;"></span>`
+          : ""
         }
         <span style="width:${size}px;height:${size}px;border-radius:9999px;background:${bg};border:2.5px solid #FFFFFF;box-shadow:0 2px 8px rgba(15,23,42,0.45);display:block;"></span>
       `;
@@ -2996,7 +3427,7 @@ export default function Admin3DMapEditor({
 
       nodeMarkersRef.current.push(marker);
     }
-  }, [nodes, nodeById, selectedSourceNodeId, mode, isDrawingWalkway, mapReady]);
+  }, [nodes, nodeById, selectedSourceNodeId, mode, isDrawingWalkway, mapReady, readOnly]);
 
   const handleToggleTilt = useCallback(() => {
     const map = mapRef.current;

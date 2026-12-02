@@ -91,7 +91,9 @@ const Public3DMap = dynamic(
 
 type PanelView = "none" | "buildings" | "detail" | "route" | "services";
 
-const SNAP_THRESHOLD_METERS = 15;
+const SNAP_THRESHOLD_METERS = 10;
+const REROUTE_OFF_PATH_METERS = 22;
+const REROUTE_MIN_MOVE_METERS = 8;
 const ARRIVAL_THRESHOLD_METERS = 15;
 const REROUTE_COOLDOWN_MS = 5000;
 
@@ -207,6 +209,7 @@ function HomePageContent() {
 
   // Auto-reroute cooldown & AbortController to cancel stale /api/route requests on rapid building switches
   const lastRerouteAtRef = useRef<number>(0);
+  const lastRerouteOriginRef = useRef<[number, number] | null>(null);
   const routeAbortControllerRef = useRef<AbortController | null>(null);
 
   // Mobile 3-detent iOS-style Bottom Sheet state ("peek" | "half" | "full")
@@ -230,11 +233,12 @@ function HomePageContent() {
     return userGpsCoords;
   }, [originMode, originBuilding, userGpsCoords]);
 
-  // 1. Snap to Path calculation (snaps within 15m of active Polyline)
+  // 1. Snap to Path calculation (snaps within 10m of active Polyline; exposes closestPointOnPath for Off-Path Dashed Connector)
   const snapResult = useMemo(() => {
     if (!routeData || !routeData.path || routeData.path.length === 0) {
       return {
         snappedCoords: rawOriginCoords,
+        closestPointOnPath: rawOriginCoords,
         distanceFromPathMeters: 0,
         isSnapped: false,
         isOffRoute: false,
@@ -901,6 +905,7 @@ function HomePageContent() {
   useEffect(() => {
     if (!targetBuilding) return;
     lastRerouteAtRef.current = Date.now();
+    lastRerouteOriginRef.current = rawOriginCoords;
     fetchRoute(rawOriginCoords, targetBuilding, {
       startNodeId: originMode === "building" ? originBuildingId : null,
     });
@@ -912,7 +917,8 @@ function HomePageContent() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [targetBuilding?.id, originMode, originBuildingId]);
 
-  // Auto-Reroute when drifting > 15m off the route Polyline (with 5-second cooldown)
+  // Auto-Reroute when drifting > 22m off the active route AND user moved >= 8m since last reroute
+  // (stationary off-path users see a steady dashed connector to the closest snapped edge without spamming /api/route)
   useEffect(() => {
     if (
       !targetBuilding ||
@@ -920,7 +926,7 @@ function HomePageContent() {
       originMode !== "gps" ||
       isMockWalking ||
       isSimulatingWalk ||
-      !snapResult.isOffRoute
+      snapResult.distanceFromPathMeters < REROUTE_OFF_PATH_METERS
     ) {
       return;
     }
@@ -933,20 +939,34 @@ function HomePageContent() {
       return;
     }
 
+    if (lastRerouteOriginRef.current) {
+      const movedSinceLastReroute = calculateDistanceMeters(
+        rawOriginCoords[0],
+        rawOriginCoords[1],
+        lastRerouteOriginRef.current[0],
+        lastRerouteOriginRef.current[1]
+      );
+      if (movedSinceLastReroute < REROUTE_MIN_MOVE_METERS) {
+        return;
+      }
+    }
+
     const now = Date.now();
     if (now - lastRerouteAtRef.current < REROUTE_COOLDOWN_MS) {
       return;
     }
 
     lastRerouteAtRef.current = now;
+    lastRerouteOriginRef.current = rawOriginCoords;
     fetchRoute(rawOriginCoords, targetBuilding, { isAutoReroute: true });
   }, [
-    snapResult.isOffRoute,
+    snapResult.distanceFromPathMeters,
     rawOriginCoords,
     targetBuilding,
     routeData,
     originMode,
     isMockWalking,
+    isSimulatingWalk,
     distanceToTargetMeters,
     fetchRoute,
   ]);
@@ -1786,6 +1806,9 @@ function HomePageContent() {
     headingUpMode,
     locateTrigger,
     isSnappedToPath: snapResult.isSnapped,
+    closestPointOnPath: snapResult.closestPointOnPath,
+    offPathDistanceM:
+      originMode === "gps" ? snapResult.distanceFromPathMeters : 0,
     isAutoRerouting,
     distanceToTargetMeters,
     focusedNode,

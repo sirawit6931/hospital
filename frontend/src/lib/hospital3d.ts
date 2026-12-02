@@ -353,6 +353,147 @@ export function routePassesThroughRing(
   return false;
 }
 
+function pointToSegmentDistMeters(
+  pLat: number,
+  pLng: number,
+  aLat: number,
+  aLng: number,
+  bLat: number,
+  bLng: number
+): number {
+  const metersPerDegLat = 111320;
+  const metersPerDegLng = 111320 * Math.cos((pLat * Math.PI) / 180);
+  const ax = (aLng - pLng) * metersPerDegLng;
+  const ay = (aLat - pLat) * metersPerDegLat;
+  const bx = (bLng - pLng) * metersPerDegLng;
+  const by = (bLat - pLat) * metersPerDegLat;
+  const abx = bx - ax;
+  const aby = by - ay;
+  const lenSq = abx * abx + aby * aby;
+  let t = 0;
+  if (lenSq > 1e-9) {
+    t = Math.max(0, Math.min(1, ((-ax) * abx + (-ay) * aby) / lenSq));
+  }
+  const sx = ax + t * abx;
+  const sy = ay + t * aby;
+  return Math.hypot(sx, sy);
+}
+
+/**
+ * Checks whether a polyline (route or chase-camera sightline) intersects OR passes within
+ * `bufferMeters` of a 3D building polygon ring. Used during Active Navigation to auto-fade
+ * flanking/foreground buildings so they never occlude the walking path or user arrow.
+ */
+export function routeNearRing(
+  path: [number, number][] | null,
+  ring: number[][],
+  bufferMeters = 14
+): boolean {
+  if (!path || path.length < 2 || !ring || ring.length < 4) {
+    return false;
+  }
+
+  // Fast bounding-box pre-filter
+  let minLat = Infinity;
+  let maxLat = -Infinity;
+  let minLng = Infinity;
+  let maxLng = -Infinity;
+  for (let i = 0; i < ring.length; i++) {
+    const lng = ring[i][0];
+    const lat = ring[i][1];
+    if (lat < minLat) minLat = lat;
+    if (lat > maxLat) maxLat = lat;
+    if (lng < minLng) minLng = lng;
+    if (lng > maxLng) maxLng = lng;
+  }
+  const padLat = (bufferMeters + 2) / 111320;
+  const padLng = (bufferMeters + 2) / (111320 * Math.cos((((minLat + maxLat) * 0.5) * Math.PI) / 180));
+
+  let bboxOverlaps = false;
+  for (let i = 0; i < path.length - 1; i++) {
+    const segMinLat = Math.min(path[i][0], path[i + 1][0]);
+    const segMaxLat = Math.max(path[i][0], path[i + 1][0]);
+    const segMinLng = Math.min(path[i][1], path[i + 1][1]);
+    const segMaxLng = Math.max(path[i][1], path[i + 1][1]);
+    if (
+      segMaxLat >= minLat - padLat &&
+      segMinLat <= maxLat + padLat &&
+      segMaxLng >= minLng - padLng &&
+      segMinLng <= maxLng + padLng
+    ) {
+      bboxOverlaps = true;
+      break;
+    }
+  }
+  if (!bboxOverlaps) return false;
+
+  if (routePassesThroughRing(path, ring)) {
+    return true;
+  }
+
+  // Check distance from every polygon vertex to each path segment
+  for (let j = 0; j < ring.length - 1; j++) {
+    const vLng = ring[j][0];
+    const vLat = ring[j][1];
+    for (let i = 0; i < path.length - 1; i++) {
+      if (
+        pointToSegmentDistMeters(
+          vLat,
+          vLng,
+          path[i][0],
+          path[i][1],
+          path[i + 1][0],
+          path[i + 1][1]
+        ) <= bufferMeters
+      ) {
+        return true;
+      }
+    }
+  }
+
+  // Check distance from every path vertex to each polygon edge
+  for (let i = 0; i < path.length; i++) {
+    const [pLat, pLng] = path[i];
+    for (let j = 0; j < ring.length - 1; j++) {
+      if (
+        pointToSegmentDistMeters(
+          pLat,
+          pLng,
+          ring[j][1],
+          ring[j][0],
+          ring[j + 1][1],
+          ring[j + 1][0]
+        ) <= bufferMeters
+      ) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Builds a ground-projected sightline segment from the chase camera behind the user
+ * to the user's current position, so foreground buildings standing between camera and user auto-fade.
+ */
+export function buildCameraOcclusionRay(
+  userCoords: [number, number],
+  headingDeg: number,
+  behindMeters = 38
+): [number, number][] {
+  const [lat, lng] = userCoords;
+  const behindRad = (((headingDeg + 180) % 360) * Math.PI) / 180;
+  const metersPerDegLat = 111320;
+  const metersPerDegLng = 111320 * Math.cos((lat * Math.PI) / 180);
+  const camLat = lat + (Math.cos(behindRad) * behindMeters) / metersPerDegLat;
+  const camLng = lng + (Math.sin(behindRad) * behindMeters) / metersPerDegLng;
+  return [
+    [camLat, camLng],
+    [lat, lng],
+  ];
+}
+
 function inferHeightFromNodeName(name: string, fallbackHeight: number): number {
   const floorMatch = name.match(/(\d+)\s*ชั้น/);
   if (floorMatch) {
@@ -857,7 +998,12 @@ export function bindMapNodesTo3DBuildings(
   routePath: [number, number][] | null = null,
   forceTranslucent = false,
   selectedBuildingId: string | null = null,
-  userCoords: [number, number] | null = null
+  userCoords: [number, number] | null = null,
+  navOptions?: {
+    isNavigating?: boolean;
+    cameraRay?: [number, number][] | null;
+    corridorBufferM?: number;
+  }
 ): BoundBuildingResult {
   const clonedFeatures: GeoJSONPolygonFeature<Building3DProps>[] =
     dataset.buildings.features.map((f, idx) => ({
@@ -992,7 +1138,42 @@ export function bindMapNodesTo3DBuildings(
     }
   }
 
-  // Pass 2: propagate translucency to the entire multi-part building (main block + all wings/roof tiers)
+  // Pass 2: propagate translucency to the entire multi-part building (main block + all wings/roof tiers),
+  // plus corridor flanking buildings & camera-occluding foreground buildings during Active Navigation.
+  const isNavMode = Boolean(navOptions?.isNavigating);
+  const corridorBufferM = navOptions?.corridorBufferM ?? 13;
+  const cameraRay = navOptions?.cameraRay ?? null;
+  const occludedGroupIds = new Set<string>();
+  const occludedLinkedNodeIds = new Set<number>();
+
+  if (isNavMode) {
+    for (const f of clonedFeatures) {
+      const ring = f.geometry.coordinates[0];
+      if (!ring || ring.length < 4) continue;
+      const nearCorridor =
+        !f.properties.is_target &&
+        Boolean(
+          routePath &&
+            routePath.length >= 2 &&
+            routeNearRing(routePath, ring, corridorBufferM)
+        );
+      const blocksCamera = Boolean(
+        cameraRay &&
+          cameraRay.length >= 2 &&
+          routeNearRing(cameraRay, ring, 7)
+      );
+      if (nearCorridor || blocksCamera) {
+        occludedGroupIds.add(f.properties.id);
+        if (f.properties.parent_id) {
+          occludedGroupIds.add(f.properties.parent_id);
+        }
+        if (f.properties.linked_node_id != null) {
+          occludedLinkedNodeIds.add(f.properties.linked_node_id);
+        }
+      }
+    }
+  }
+
   for (const f of clonedFeatures) {
     const ring = f.geometry.coordinates[0];
     const inUserGroup =
@@ -1013,14 +1194,24 @@ export function bindMapNodesTo3DBuildings(
       }
     }
 
-    const routeCrossed =
-      Boolean(
-        routePath &&
-          routePath.length >= 2 &&
-          routePassesThroughRing(routePath, ring)
-      );
+    const routeCrossed = Boolean(
+      routePath &&
+        routePath.length >= 2 &&
+        routePassesThroughRing(routePath, ring)
+    );
 
-    if (forceTranslucent || inUserGroup || routeCrossed) {
+    const inOccludedGroup =
+      isNavMode &&
+      (occludedGroupIds.has(f.properties.id) ||
+        Boolean(
+          f.properties.parent_id && occludedGroupIds.has(f.properties.parent_id)
+        ) ||
+        Boolean(
+          f.properties.linked_node_id != null &&
+            occludedLinkedNodeIds.has(f.properties.linked_node_id)
+        ));
+
+    if (forceTranslucent || inUserGroup || routeCrossed || inOccludedGroup) {
       f.properties.route_through = true;
       if (routeCrossed) {
         hasRouteThroughAnyBuilding = true;
@@ -1105,4 +1296,151 @@ export function computePlaced3DBuildingNodeIds(
     }
   }
   return placed;
+}
+
+export interface ElementAreaMetrics {
+  widthM: number;
+  depthM: number;
+  areaSqM: number;
+  boxCenterLat: number;
+  boxCenterLng: number;
+  angleDeg: number;
+}
+
+/**
+ * Computes bounding width/depth (meters), Shoelace area (sq.m), and bounding box center
+ * for any CustomMapElement (supports both arbitrary `polygon_ring` and rectangular elements).
+ */
+export function computeElementAreaMetrics(
+  el: CustomMapElement
+): ElementAreaMetrics {
+  const mPerLat = 111320;
+  const mPerLng = Math.max(1, 111320 * Math.cos((el.center_lat * Math.PI) / 180));
+
+  if (el.polygon_ring && el.polygon_ring.length >= 3) {
+    let minLng = Infinity;
+    let maxLng = -Infinity;
+    let minLat = Infinity;
+    let maxLat = -Infinity;
+    for (const [lng, lat] of el.polygon_ring) {
+      if (lng < minLng) minLng = lng;
+      if (lng > maxLng) maxLng = lng;
+      if (lat < minLat) minLat = lat;
+      if (lat > maxLat) maxLat = lat;
+    }
+    const boxCenterLat = (minLat + maxLat) * 0.5;
+    const boxCenterLng = (minLng + maxLng) * 0.5;
+    const widthM = Math.max(2, (maxLng - minLng) * mPerLng);
+    const depthM = Math.max(2, (maxLat - minLat) * mPerLat);
+
+    // Shoelace formula in local metric plane
+    let sum2 = 0;
+    const n = el.polygon_ring.length;
+    for (let i = 0; i < n; i++) {
+      const [lng1, lat1] = el.polygon_ring[i];
+      const [lng2, lat2] = el.polygon_ring[(i + 1) % n];
+      const x1 = (lng1 - boxCenterLng) * mPerLng;
+      const y1 = (lat1 - boxCenterLat) * mPerLat;
+      const x2 = (lng2 - boxCenterLng) * mPerLng;
+      const y2 = (lat2 - boxCenterLat) * mPerLat;
+      sum2 += x1 * y2 - x2 * y1;
+    }
+    const areaSqM = Math.abs(sum2) * 0.5;
+
+    return {
+      widthM: Number(widthM.toFixed(1)),
+      depthM: Number(depthM.toFixed(1)),
+      areaSqM: Math.round(areaSqM),
+      boxCenterLat: Number(boxCenterLat.toFixed(6)),
+      boxCenterLng: Number(boxCenterLng.toFixed(6)),
+      angleDeg: 0,
+    };
+  }
+
+  if (el.kind === "tree") {
+    const r = Math.max(1, el.radius_m ?? 3.5);
+    return {
+      widthM: Number((r * 2).toFixed(1)),
+      depthM: Number((r * 2).toFixed(1)),
+      areaSqM: Math.round(Math.PI * r * r),
+      boxCenterLat: el.center_lat,
+      boxCenterLng: el.center_lng,
+      angleDeg: 0,
+    };
+  }
+
+  const widthM = Math.max(2, el.width_m ?? 26);
+  const depthM = Math.max(2, el.depth_m ?? 16);
+  return {
+    widthM: Number(widthM.toFixed(1)),
+    depthM: Number(depthM.toFixed(1)),
+    areaSqM: Math.round(widthM * depthM),
+    boxCenterLat: el.center_lat,
+    boxCenterLng: el.center_lng,
+    angleDeg: el.angle_deg ?? -24,
+  };
+}
+
+/**
+ * Scales every vertex of an open `[lng, lat][]` polygon ring in local rotated metric coordinates
+ * around `(anchorLat, anchorLng)` by `(scaleX, scaleY)`.
+ */
+export function scalePolygonRingAroundAnchor(
+  ring: [number, number][],
+  anchorLat: number,
+  anchorLng: number,
+  scaleX: number,
+  scaleY: number,
+  angleDeg = 0
+): [number, number][] {
+  const mPerLat = 111320;
+  const mPerLng = Math.max(1, 111320 * Math.cos((anchorLat * Math.PI) / 180));
+  const rad = (angleDeg * Math.PI) / 180;
+  const cosA = Math.cos(rad);
+  const sinA = Math.sin(rad);
+
+  return ring.map(([lng, lat]) => {
+    const dx = (lng - anchorLng) * mPerLng;
+    const dy = (lat - anchorLat) * mPerLat;
+    // Project onto local (u, v) frame
+    const u = dx * cosA + dy * sinA;
+    const v = -dx * sinA + dy * cosA;
+    const su = u * scaleX;
+    const sv = v * scaleY;
+    // Rotate back to (east, north)
+    const rx = su * cosA - sv * sinA;
+    const ry = su * sinA + sv * cosA;
+    return [
+      Number((anchorLng + rx / mPerLng).toFixed(6)),
+      Number((anchorLat + ry / mPerLat).toFixed(6)),
+    ];
+  });
+}
+
+/**
+ * Rotates every vertex of an open `[lng, lat][]` polygon ring in local metric coordinates
+ * around `(centerLat, centerLng)` by `deltaDeg` degrees (clockwise-positive matching building angle convention).
+ */
+export function rotatePolygonRingAroundCenter(
+  ring: [number, number][],
+  centerLat: number,
+  centerLng: number,
+  deltaDeg: number
+): [number, number][] {
+  const mPerLat = 111320;
+  const mPerLng = Math.max(1, 111320 * Math.cos((centerLat * Math.PI) / 180));
+  const rad = (deltaDeg * Math.PI) / 180;
+  const cosA = Math.cos(rad);
+  const sinA = Math.sin(rad);
+
+  return ring.map(([lng, lat]) => {
+    const dx = (lng - centerLng) * mPerLng;
+    const dy = (lat - centerLat) * mPerLat;
+    const rx = dx * cosA - dy * sinA;
+    const ry = dx * sinA + dy * cosA;
+    return [
+      Number((centerLng + rx / mPerLng).toFixed(6)),
+      Number((centerLat + ry / mPerLat).toFixed(6)),
+    ];
+  });
 }
