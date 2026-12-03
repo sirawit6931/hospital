@@ -2296,24 +2296,6 @@ export default function AdminBuildingsWorkspacePage() {
 
                   <div className="space-y-1">
                     <label className="block text-xs font-bold text-slate-700">
-                      คำค้นหาเพิ่มเติม (Keywords)
-                    </label>
-                    <input
-                      type="text"
-                      value={editorDraft.keywords}
-                      onChange={(e) =>
-                        setEditorDraft((prev) => ({
-                          ...prev,
-                          keywords: e.target.value,
-                        }))
-                      }
-                      placeholder="เช่น OPD, รับยา, การเงิน, เอกซเรย์ (คั่นด้วยจุลภาค)"
-                      className="w-full min-h-[40px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:border-[#0F766E]"
-                    />
-                  </div>
-
-                  <div className="space-y-1">
-                    <label className="block text-xs font-bold text-slate-700">
                       คำแนะนำการเดินภายในอาคาร
                     </label>
                     <textarea
@@ -2847,7 +2829,7 @@ export default function AdminBuildingsWorkspacePage() {
                 <span className="font-bold text-[#0F766E]">ลำดับการกรอก:</span>{" "}
                 1) กรอกชื่ออาคารและชื่อย่อ{" "}
                 2) เลือกจำนวนชั้น{" "}
-                3) กรอกข้อมูลแต่ละชั้นและคำค้นหาเพิ่มเติม
+                3) กรอกข้อมูลแผนกและห้องตรวจแต่ละชั้น
               </div>
 
               <div className="grid grid-cols-2 gap-2.5">
@@ -3044,22 +3026,6 @@ export default function AdminBuildingsWorkspacePage() {
                                         ))}
                                       </select>
                                     </div>
-                                    <div className="col-span-2">
-                                      <label className="mb-1 block text-[11px] font-bold text-slate-600">
-                                        คำค้นหาเพิ่มเติม
-                                      </label>
-                                      <input
-                                        type="text"
-                                        value={department.keywords}
-                                        onChange={(e) =>
-                                          updateBuildingDepartment(index, {
-                                            keywords: e.target.value,
-                                          })
-                                        }
-                                        placeholder="เช่น OPD, ผู้ป่วยนอก"
-                                        className="min-h-[36px] w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs focus:border-[#0F766E] focus:outline-none"
-                                      />
-                                    </div>
                                   </div>
                                 </div>
                               ))}
@@ -3150,24 +3116,6 @@ export default function AdminBuildingsWorkspacePage() {
                     </p>
                   </div>
                 )}
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">
-                  คำค้นหาเพิ่มเติม (คั่นด้วยจุลภาค)
-                </label>
-                <input
-                  type="text"
-                  value={buildingModal.keywords}
-                  onChange={(e) =>
-                    setBuildingModal({
-                      ...buildingModal,
-                      keywords: e.target.value,
-                    })
-                  }
-                  placeholder="เช่น MICU, Stroke, หอผู้ป่วยใน"
-                  className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 focus:outline-none focus:border-[#0F766E]"
-                />
               </div>
 
               <div className="grid grid-cols-2 gap-2.5">
@@ -3487,14 +3435,6 @@ export default function AdminBuildingsWorkspacePage() {
                             {dept.phone || "ไม่ระบุ"}
                           </p>
                         </div>
-                        {dept.keywords && (
-                          <p className="mt-2 text-xs text-slate-600">
-                            <span className="font-semibold text-slate-700">
-                              คำค้นหา:{" "}
-                            </span>
-                            {dept.keywords}
-                          </p>
-                        )}
                       </div>
                       <button
                         type="button"
@@ -3644,21 +3584,6 @@ export default function AdminBuildingsWorkspacePage() {
                     setDeptModal({ ...deptModal, phone: e.target.value })
                   }
                   placeholder="042-176-000"
-                  className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 focus:outline-none focus:border-[#0F766E]"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">
-                  คำค้นหาเพิ่มเติม
-                </label>
-                <input
-                  type="text"
-                  value={deptModal.keywords}
-                  onChange={(e) =>
-                    setDeptModal({ ...deptModal, keywords: e.target.value })
-                  }
-                  placeholder="เช่น X-Ray, รังสี, เอ็กซ์เรย์"
                   className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 focus:outline-none focus:border-[#0F766E]"
                 />
               </div>

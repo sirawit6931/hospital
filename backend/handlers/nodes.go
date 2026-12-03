@@ -12,6 +12,7 @@ import (
 	"gorm.io/gorm"
 
 	"hospital-nav-backend/config"
+	"hospital-nav-backend/keywords"
 	"hospital-nav-backend/models"
 )
 
@@ -307,7 +308,7 @@ func CreateNode(c *gin.Context) {
 		floorRange,
 		serviceStatus,
 		categoryID,
-		strings.TrimSpace(req.Keywords),
+		"",
 		strings.TrimSpace(req.IndoorGuide),
 		coverImage,
 		imagesJSON,
@@ -321,6 +322,10 @@ func CreateNode(c *gin.Context) {
 			"error": "Failed to create map node",
 		})
 		return
+	}
+
+	if autoKw, syncErr := keywords.SyncNodeKeywords(config.DB, created.ID); syncErr == nil {
+		created.Keywords = autoKw
 	}
 
 	actionLabel := "อัปเดตแผนที่ 3D"
@@ -496,7 +501,7 @@ func UpdateNode(c *gin.Context) {
 			nextFloors,
 			nextStatus,
 			nextCategoryID,
-			strings.TrimSpace(req.Keywords),
+			before.Keywords,
 			strings.TrimSpace(req.IndoorGuide),
 			nextCover,
 			nextImagesJSON,
@@ -524,6 +529,11 @@ func UpdateNode(c *gin.Context) {
 			  AND (e.from_node = ? OR e.to_node = ?)
 		`, id, id).Error; err != nil {
 			return err
+		}
+
+		// Recalculate automatic keywords for this node (and any child nodes if building).
+		if autoKw, syncErr := keywords.SyncNodeKeywords(tx, updated.ID); syncErr == nil {
+			updated.Keywords = autoKw
 		}
 
 		return nil

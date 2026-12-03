@@ -14,6 +14,7 @@ import (
 	"gorm.io/gorm"
 
 	"hospital-nav-backend/config"
+	"hospital-nav-backend/keywords"
 	"hospital-nav-backend/models"
 )
 
@@ -330,6 +331,12 @@ func RollbackAuditLog(c *gin.Context) {
 				if err := tx.Delete(&models.Department{}, logRow.EntityID).Error; err != nil {
 					return err
 				}
+				if !isNullJSONB(logRow.AfterJSON) {
+					var after models.Department
+					if err := json.Unmarshal(logRow.AfterJSON, &after); err == nil && after.NodeID > 0 {
+						_ = keywords.SyncBuildingKeywords(tx, after.NodeID)
+					}
+				}
 			} else {
 				if isNullJSONB(logRow.BeforeJSON) {
 					return errors.New("ไม่มีข้อมูลแผนกก่อนแก้ไขสำหรับย้อนกลับ")
@@ -338,11 +345,15 @@ func RollbackAuditLog(c *gin.Context) {
 				if err := json.Unmarshal(logRow.BeforeJSON, &before); err != nil {
 					return fmt.Errorf("ข้อมูลแผนกก่อนแก้ไขไม่ถูกต้อง: %w", err)
 				}
+				before.Keywords = keywords.GenerateDepartmentKeywords(before)
 				if isDelete {
 					if err := tx.Create(&before).Error; err != nil {
 						return err
 					}
+					_ = keywords.SyncBuildingKeywords(tx, before.NodeID)
 				} else {
+					var current models.Department
+					_ = tx.First(&current, logRow.EntityID).Error
 					if err := tx.Model(&models.Department{}).Where("id = ?", logRow.EntityID).Updates(map[string]any{
 						"node_id":         before.NodeID,
 						"name":            before.Name,
@@ -352,6 +363,10 @@ func RollbackAuditLog(c *gin.Context) {
 						"keywords":        before.Keywords,
 					}).Error; err != nil {
 						return err
+					}
+					_ = keywords.SyncBuildingKeywords(tx, before.NodeID)
+					if current.NodeID > 0 && current.NodeID != before.NodeID {
+						_ = keywords.SyncBuildingKeywords(tx, current.NodeID)
 					}
 				}
 			}

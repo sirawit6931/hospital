@@ -12,6 +12,7 @@ import (
 
 	"hospital-nav-backend/config"
 	"hospital-nav-backend/handlers"
+	"hospital-nav-backend/keywords"
 	"hospital-nav-backend/middleware"
 )
 
@@ -105,6 +106,10 @@ func main() {
 
 	if err := config.MigrateAndSeedAdminTables(); err != nil {
 		log.Fatalf("Admin tables migration/seed error: %v", err)
+	}
+
+	if err := keywords.SyncAllKeywords(config.DB); err != nil {
+		log.Printf("Warning: auto-keywords sync failed: %v", err)
 	}
 
 	// Ensure uploads directory exists for serving building photos.

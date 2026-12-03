@@ -137,7 +137,6 @@ export default function AdminSurveyPage() {
   const [pinIsBuilding, setPinIsBuilding] = useState(true);
   const [pinName, setPinName] = useState("");
   const [pinCategoryId, setPinCategoryId] = useState<number | null>(null);
-  const [pinKeywords, setPinKeywords] = useState("");
   const [pinIndoorGuide, setPinIndoorGuide] = useState("");
   const [pinImageUrls, setPinImageUrls] = useState<string[]>([]);
   const [pinFloors, setPinFloors] = useState<
@@ -866,7 +865,7 @@ export default function AdminSurveyPage() {
         is_building: pinIsBuilding,
         category_id: pinIsBuilding ? pinCategoryId : null,
         floor_range: pinIsBuilding ? computedFloorRange : "",
-        keywords: pinIsBuilding ? pinKeywords.trim() : "",
+        keywords: "",
         indoor_guide: pinIsBuilding ? pinIndoorGuide.trim() : "",
         image_url: pinIsBuilding ? pinImageUrls[0] || "" : "",
         image_urls: pinIsBuilding ? pinImageUrls : [],
@@ -894,7 +893,6 @@ export default function AdminSurveyPage() {
       setPinnedNodes((prev) => [res.data, ...prev]);
       setPinName("");
       setPinCategoryId(null);
-      setPinKeywords("");
       setPinIndoorGuide("");
       setPinImageUrls([]);
       setPinFloors([{ id: "fl-1", floor: "ชั้น 1", rooms: [], draftRoom: "" }]);
@@ -1840,18 +1838,6 @@ export default function AdminSurveyPage() {
                     </div>
                   </div>
 
-                  <div>
-                    <label className="block text-xs font-bold text-slate-700 mb-1">
-                      คำค้นหาเพิ่มเติม (ถ้ามี)
-                    </label>
-                    <input
-                      type="text"
-                      value={pinKeywords}
-                      onChange={(e) => setPinKeywords(e.target.value)}
-                      placeholder="เช่น NICU, OPD, รับยา"
-                      className="w-full min-h-[40px] px-3.5 rounded-xl bg-slate-50 border border-slate-200 text-sm text-[#0F172A] focus:bg-white focus:outline-none focus:border-[#0F766E]"
-                    />
-                  </div>
                   <div>
                     <label className="block text-xs font-bold text-slate-700 mb-1">
                       คำแนะนำภายในอาคาร

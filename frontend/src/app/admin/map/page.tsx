@@ -7,7 +7,6 @@ import { useConfirm } from "@/components/providers/ConfirmDialogProvider";
 import { useUnsavedGuard } from "@/components/providers/UnsavedChangesProvider";
 import {
   Accessibility,
-  AlertCircle,
   AlertTriangle,
   ArrowDown,
   ArrowLeft,
@@ -16,6 +15,7 @@ import {
   Box,
   Building2,
   Car,
+  Check,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
@@ -240,7 +240,6 @@ export default function AdminMapPage() {
     is_live: boolean;
   } | null>(null);
   const [liveWarningDismissed, setLiveWarningDismissed] = useState(false);
-  const [draftRecoveryDismissed, setDraftRecoveryDismissed] = useState(false);
 
   // Full-Viewport UI & Floating Popover state
   const [sidebarHidden, setSidebarHidden] = useState(false);
@@ -397,40 +396,11 @@ export default function AdminMapPage() {
   const [selected3DIsWing, setSelected3DIsWing] = useState(false);
   const [isSaving3D, setIsSaving3D] = useState(false);
   const [hasUnsaved3D, setHasUnsaved3D] = useState(false);
-  const [autoSaveEnabled, setAutoSaveEnabled] = useState<boolean>(() => {
-    if (typeof window === "undefined") return true;
-    try {
-      const saved = window.localStorage.getItem("sakon_admin_3d_autosave_v1");
-      return saved === null ? true : saved === "true";
-    } catch {
-      return true;
-    }
-  });
   const [shortcutsHelpOpen, setShortcutsHelpOpen] = useState(false);
-  const [autoSaveStatus, setAutoSaveStatus] = useState<
-    "idle" | "pending" | "saving" | "saved" | "error"
-  >("idle");
-  const [recoverableDraft, setRecoverableDraft] = useState<{
-    savedAt: string;
-    versionId: number | null;
-    payload: Map3DOverridesPayload;
-  } | null>(null);
-  const getLocal3DDraftKey = useCallback(
-    (verId: number | null | undefined) =>
-      `sakon_admin_3d_draft_v_${verId || "live"}`,
-    []
-  );
-  useEffect(() => {
-    try {
-      window.localStorage.setItem(
-        "sakon_admin_3d_autosave_v1",
-        String(autoSaveEnabled)
-      );
-    } catch {
-      // ignore storage errors
-    }
-  }, [autoSaveEnabled]);
   const saveSeqRef = useRef(0);
+  const lastSavedOverrides3DRef = useRef<Map3DOverridesPayload>(
+    EMPTY_MAP_3D_OVERRIDES
+  );
   const overrides3DRef = useRef(overrides3D);
   useEffect(() => {
     overrides3DRef.current = overrides3D;
@@ -530,7 +500,7 @@ export default function AdminMapPage() {
         setSelectedSourceNodeId(null);
         setUndoStack([]);
         if (overridesRes.data) {
-          setOverrides3D({
+          const loadedPayload: Map3DOverridesPayload = {
             overrides: overridesRes.data.overrides || {},
             custom_parts: overridesRes.data.custom_parts || [],
             custom_elements: overridesRes.data.custom_elements || [],
@@ -538,36 +508,11 @@ export default function AdminMapPage() {
             walkway_lines: overridesRes.data.walkway_lines || [],
             hidden_walkway_line_ids:
               overridesRes.data.hidden_walkway_line_ids || [],
-          });
+          };
+          lastSavedOverrides3DRef.current =
+            cloneOverridesSnapshot(loadedPayload);
+          setOverrides3D(loadedPayload);
           setHasUnsaved3D(false);
-          setAutoSaveStatus("idle");
-
-          // Check if an unsynced local draft exists in localStorage (e.g. from network drop / server restart / crash)
-          try {
-            const rawDraft = window.localStorage.getItem(
-              getLocal3DDraftKey(versionId)
-            );
-            if (rawDraft) {
-              const parsed = JSON.parse(rawDraft) as {
-                savedAt?: string;
-                versionId?: number | null;
-                payload?: Map3DOverridesPayload;
-              };
-              if (parsed?.payload && parsed?.savedAt) {
-                setRecoverableDraft({
-                  savedAt: parsed.savedAt,
-                  versionId: versionId ?? null,
-                  payload: parsed.payload,
-                });
-              } else {
-                setRecoverableDraft(null);
-              }
-            } else {
-              setRecoverableDraft(null);
-            }
-          } catch {
-            setRecoverableDraft(null);
-          }
         }
       } catch (err) {
         showToast("error", extractApiError(err, "ไม่สามารถโหลดข้อมูลแผนที่ได้"));
@@ -632,9 +577,8 @@ export default function AdminMapPage() {
     return () => window.removeEventListener("admin-sidebar-state", onState);
   }, []);
 
-  // Guard browser refresh/close and Admin Sidebar navigation when 3D model has unsaved or in-flight edits (Draft only)
-  const is3DSavePendingOrActive =
-    !isReadOnly && (hasUnsaved3D || isSaving3D || autoSaveStatus === "pending");
+  // Guard browser refresh/close and Admin Sidebar navigation when 3D model has unsaved edits (Draft only)
+  const is3DSavePendingOrActive = !isReadOnly && (hasUnsaved3D || isSaving3D);
 
   // Immediately clear any in-progress drawing, vertex handles, modals, or editing modes when switching to a LIVE (Read-Only) version
   useEffect(() => {
@@ -655,55 +599,28 @@ export default function AdminMapPage() {
     setEdgeModal(null);
     setEditVersionModal(null);
     setHasUnsaved3D(false);
-    setAutoSaveStatus("idle");
-    setRecoverableDraft(null);
-    // Clean up any stale localStorage 3D draft for LIVE versions so it can never reappear
-    if (activeVersionId) {
-      try {
-        window.localStorage.removeItem(getLocal3DDraftKey(activeVersionId));
-      } catch {
-        // ignore storage errors
-      }
-    }
-  }, [isReadOnly, activeVersionId, getLocal3DDraftKey]);
+  }, [isReadOnly]);
 
   useUnsavedGuard("admin-map-3d", {
     isDirty: is3DSavePendingOrActive,
-    title: "กำลังบันทึกหรือยังไม่ได้บันทึกการแก้ไขแผนที่ 3D",
+    title: "ยังไม่ได้บันทึกการแก้ไขแผนที่ 3D",
     description:
-      "มีการปรับแต่งแผนที่ 3D ที่กำลังรอระบบบันทึกอัตโนมัติหรือกำลังบันทึกอยู่ หากออกตอนนี้การแก้ไขล่าสุดอาจไม่สมบูรณ์",
-    confirmLabel: "ออกโดยไม่รอบันทึก",
+      "มีการปรับแต่งแผนที่ 3D ที่ยังไม่ได้บันทึก หากออกจากหน้านี้การแก้ไขที่ยังไม่บันทึกจะหายไป",
+    confirmLabel: "ออกโดยไม่บันทึก",
     cancelLabel: "อยู่ต่อเพื่อบันทึก",
   });
 
   useEffect(() => {
     if (!is3DSavePendingOrActive) return;
-    const flushLocalDraft = () => {
-      try {
-        window.localStorage.setItem(
-          getLocal3DDraftKey(activeVersionId),
-          JSON.stringify({
-            savedAt: new Date().toISOString(),
-            versionId: activeVersionId,
-            payload: overrides3DRef.current,
-          })
-        );
-      } catch {
-        // ignore storage quota errors
-      }
-    };
     const handleBeforeUnload = (e: BeforeUnloadEvent) => {
-      flushLocalDraft();
       e.preventDefault();
       e.returnValue = "";
     };
     window.addEventListener("beforeunload", handleBeforeUnload);
-    window.addEventListener("pagehide", flushLocalDraft);
     return () => {
       window.removeEventListener("beforeunload", handleBeforeUnload);
-      window.removeEventListener("pagehide", flushLocalDraft);
     };
-  }, [is3DSavePendingOrActive, activeVersionId, getLocal3DDraftKey]);
+  }, [is3DSavePendingOrActive]);
 
   const handleToggleFullscreen = () => {
     window.dispatchEvent(new Event("admin-sidebar-toggle"));
@@ -727,7 +644,6 @@ export default function AdminMapPage() {
     }
     setActiveVersionId(nextVersionId);
     setLiveWarningDismissed(false);
-    setDraftRecoveryDismissed(false);
     await loadVersionData(nextVersionId);
   };
 
@@ -846,7 +762,7 @@ export default function AdminMapPage() {
   const pushMapUndo = useCallback((action: MapUndoAction) => {
     setMapUndoStack((prev) => {
       const next = [...prev, action];
-      return next.length > 30 ? next.slice(next.length - 30) : next;
+      return next.length > 40 ? next.slice(next.length - 40) : next;
     });
   }, []);
 
@@ -1125,7 +1041,7 @@ export default function AdminMapPage() {
           selected3DIsWing,
         },
       ];
-      return next.length > 30 ? next.slice(next.length - 30) : next;
+      return next.length > 40 ? next.slice(next.length - 40) : next;
     });
   }, [
     overrides3D,
@@ -1705,7 +1621,6 @@ export default function AdminMapPage() {
       const seq = ++saveSeqRef.current;
       const payload = overrides3DRef.current;
       setIsSaving3D(true);
-      setAutoSaveStatus("saving");
       try {
         const res = await api.put<Map3DOverridesPayload>(
           "/api/admin/map-3d-overrides",
@@ -1717,15 +1632,18 @@ export default function AdminMapPage() {
           }
         );
         if (seq === saveSeqRef.current) {
+          const savedPayload: Map3DOverridesPayload = {
+            overrides: res.data.overrides || {},
+            custom_parts: res.data.custom_parts || [],
+            custom_elements: res.data.custom_elements || [],
+            hidden_element_ids: res.data.hidden_element_ids || [],
+            walkway_lines: res.data.walkway_lines || [],
+            hidden_walkway_line_ids: res.data.hidden_walkway_line_ids || [],
+          };
+          lastSavedOverrides3DRef.current =
+            cloneOverridesSnapshot(savedPayload);
           if (!silent) {
-            setOverrides3D({
-              overrides: res.data.overrides || {},
-              custom_parts: res.data.custom_parts || [],
-              custom_elements: res.data.custom_elements || [],
-              hidden_element_ids: res.data.hidden_element_ids || [],
-              walkway_lines: res.data.walkway_lines || [],
-              hidden_walkway_line_ids: res.data.hidden_walkway_line_ids || [],
-            });
+            setOverrides3D(savedPayload);
             setSelected3D((prev) => {
               if (!prev) return prev;
               const savedPart = res.data.custom_parts?.find(
@@ -1747,13 +1665,6 @@ export default function AdminMapPage() {
             });
           }
           setHasUnsaved3D(false);
-          setAutoSaveStatus("saved");
-          setRecoverableDraft(null);
-          try {
-            window.localStorage.removeItem(getLocal3DDraftKey(activeVersionId));
-          } catch {
-            // ignore storage errors
-          }
         }
 
         if (!silent) {
@@ -1787,7 +1698,6 @@ export default function AdminMapPage() {
           }
         }
       } catch (err) {
-        setAutoSaveStatus("error");
         showToast("error", extractApiError(err, "ไม่สามารถบันทึกโมเดล 3D ได้"));
       } finally {
         if (seq === saveSeqRef.current) {
@@ -1795,55 +1705,33 @@ export default function AdminMapPage() {
         }
       }
     },
-    [activeVersionId, showToast]
+    [activeVersionId, isReadOnly, showToast]
   );
 
-  // Debounced Auto-save (1.8s after admin stops editing 3D blocks, orange walkways, or campus elements)
-  // Lightweight Local Draft Backup (1s debounce to localStorage — strictly Draft only, never writes on LIVE)
-  useEffect(() => {
+  // Revert all unsaved 3D edits back to the last server-saved snapshot
+  const handleRevert3DToLastSaved = useCallback(async () => {
     if (isReadOnly || !hasUnsaved3D) return;
-    const draftTimer = window.setTimeout(() => {
-      try {
-        window.localStorage.setItem(
-          getLocal3DDraftKey(activeVersionId),
-          JSON.stringify({
-            savedAt: new Date().toISOString(),
-            versionId: activeVersionId,
-            payload: overrides3DRef.current,
-          })
-        );
-      } catch {
-        // ignore storage quota errors
-      }
-    }, 1000);
-    return () => window.clearTimeout(draftTimer);
-  }, [isReadOnly, hasUnsaved3D, overrides3D, activeVersionId, getLocal3DDraftKey]);
+    const ok = await confirm({
+      variant: "warning",
+      title: "ยืนยันการคืนค่าเดิม",
+      description:
+        "ยกเลิกการแก้ไขโมเดล 3D ที่ยังไม่ได้บันทึกทั้งหมด และย้อนกลับไปใช้ข้อมูลล่าสุดที่บันทึกไว้บนเซิร์ฟเวอร์ใช่หรือไม่?",
+      confirmLabel: "คืนค่าเดิม",
+      cancelLabel: "ยกเลิก",
+    });
+    if (!ok) return;
 
-  // Smooth Debounced Server Auto-save (4.5s after admin stops editing — disabled in LIVE Read-Only mode)
-  useEffect(() => {
-    if (isReadOnly || !hasUnsaved3D || !autoSaveEnabled) return;
-    setAutoSaveStatus((prev) => (prev === "pending" ? prev : "pending"));
-    const timer = window.setTimeout(() => {
-      void handleSave3DOverrides({ silent: true });
-    }, 4500);
-    return () => window.clearTimeout(timer);
-  }, [isReadOnly, hasUnsaved3D, autoSaveEnabled, overrides3D, handleSave3DOverrides]);
-
-  // Auto-sync pending 3D edits back to server as soon as internet connection is restored (Draft only)
-  useEffect(() => {
-    const handleOnline = () => {
-      if (isReadOnly) return;
-      if (hasUnsaved3D || autoSaveStatus === "error") {
-        showToast(
-          "success",
-          "กลับมาออนไลน์แล้ว — กำลังซิงค์งาน 3D ขึ้นเซิร์ฟเวอร์อัตโนมัติ..."
-        );
-        void handleSave3DOverrides({ silent: true });
-      }
-    };
-    window.addEventListener("online", handleOnline);
-    return () => window.removeEventListener("online", handleOnline);
-  }, [isReadOnly, hasUnsaved3D, autoSaveStatus, handleSave3DOverrides, showToast]);
+    const restored = cloneOverridesSnapshot(lastSavedOverrides3DRef.current);
+    setOverrides3D(restored);
+    setHasUnsaved3D(false);
+    setUndoStack([]);
+    setRedoStack([]);
+    setSelected3D(null);
+    setSelectedElementId(null);
+    setSelectedWalkway(null);
+    setEditVertices3D(false);
+    showToast("success", "คืนค่าแผนที่ 3D กลับเป็นสถานะที่บันทึกล่าสุดแล้ว");
+  }, [isReadOnly, hasUnsaved3D, confirm, showToast]);
 
   const selectedElement: CustomMapElement | null =
     (overrides3D.custom_elements || []).find(
@@ -3326,53 +3214,58 @@ export default function AdminMapPage() {
                     </button>
                   )}
 
-                  {/* Primary Quick-Save Button (Draft only; hidden in LIVE Read-Only mode) */}
+                  {/* Manual Save & Revert Controls (Draft only; hidden in LIVE Read-Only mode) */}
                   {!isReadOnly && (
-                    <button
-                      type="button"
-                      onClick={() => void handleSave3DOverrides({ silent: false })}
-                      disabled={isSaving3D}
-                      title={
-                        hasUnsaved3D
-                          ? "มีการแก้ไขที่ยังไม่บันทึก — คลิกเพื่อบันทึกทันที (Ctrl+S)"
-                          : "บันทึกข้อมูลแผนที่ 3D แล้ว (คลิกเพื่อบันทึกซ้ำ / Ctrl+S)"
-                      }
-                      aria-label="บันทึกแผนที่ 3D"
-                      className={`h-9 px-3 rounded-xl border text-xs font-bold inline-flex items-center gap-1.5 shrink-0 transition-all cursor-pointer ${isSaving3D || autoSaveStatus === "saving"
-                        ? "bg-sky-600 border-sky-600 text-white shadow-xs"
-                        : autoSaveStatus === "error"
-                          ? "bg-[#BE123C] hover:bg-rose-800 border-rose-700 text-white shadow-sm"
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => void handleSave3DOverrides({ silent: false })}
+                        disabled={isSaving3D || !hasUnsaved3D}
+                        title={
+                          hasUnsaved3D
+                            ? "มีการแก้ไขที่ยังไม่บันทึก — คลิกเพื่อบันทึกทันที (Ctrl+S)"
+                            : "บันทึกข้อมูลล่าสุดเรียบร้อยแล้ว"
+                        }
+                        aria-label="บันทึกแผนที่ 3D"
+                        className={`h-9 px-3 rounded-xl border text-xs font-bold inline-flex items-center gap-1.5 shrink-0 transition-all ${isSaving3D
+                          ? "bg-sky-600 border-sky-600 text-white shadow-xs cursor-wait"
                           : hasUnsaved3D
-                            ? "bg-amber-500 hover:bg-amber-600 border-amber-600 text-white shadow-sm ring-2 ring-amber-400/40"
-                            : "bg-emerald-50 hover:bg-emerald-100 border-emerald-200 text-emerald-700"
-                        }`}
-                    >
-                      {isSaving3D || autoSaveStatus === "saving" ? (
-                        <>
-                          <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                          <span>กำลังบันทึก...</span>
-                        </>
-                      ) : autoSaveStatus === "error" ? (
-                        <>
-                          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                          <span>บันทึกใหม่</span>
-                        </>
-                      ) : hasUnsaved3D ? (
-                        <>
-                          <span className="relative flex h-2 w-2 shrink-0">
-                            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-white opacity-80" />
-                            <span className="relative inline-flex rounded-full h-2 w-2 bg-white" />
-                          </span>
-                          <Save className="w-3.5 h-3.5 shrink-0" />
-                          <span>บันทึก</span>
-                        </>
-                      ) : (
-                        <>
-                          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                          <span>บันทึกแล้ว</span>
-                        </>
+                            ? "bg-teal-600 hover:bg-teal-700 border-teal-700 text-white shadow-sm ring-2 ring-teal-500/30 cursor-pointer"
+                            : "bg-slate-50 border-slate-200 text-slate-400 cursor-default"
+                          }`}
+                      >
+                        {isSaving3D ? (
+                          <>
+                            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                            <span>กำลังบันทึก...</span>
+                          </>
+                        ) : hasUnsaved3D ? (
+                          <>
+                            <span className="w-2 h-2 rounded-full bg-amber-300 shrink-0" />
+                            <Save className="w-3.5 h-3.5 shrink-0" />
+                            <span>บันทึก</span>
+                          </>
+                        ) : (
+                          <>
+                            <Check className="w-3.5 h-3.5 shrink-0 text-emerald-600" />
+                            <span className="text-slate-500">บันทึกแล้ว</span>
+                          </>
+                        )}
+                      </button>
+
+                      {hasUnsaved3D && !isSaving3D && (
+                        <button
+                          type="button"
+                          onClick={handleRevert3DToLastSaved}
+                          title="คืนค่าเดิมทั้งหมดกลับไปยังจุดที่บันทึกล่าสุดบนเซิร์ฟเวอร์"
+                          aria-label="คืนค่าเดิม"
+                          className="h-9 px-2.5 rounded-xl border border-slate-200 bg-white hover:bg-rose-50 hover:border-rose-200 text-slate-600 hover:text-rose-700 text-xs font-semibold inline-flex items-center gap-1 shrink-0 cursor-pointer transition-colors"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                          <span className="hidden lg:inline">คืนค่าเดิม</span>
+                        </button>
                       )}
-                    </button>
+                    </>
                   )}
                 </div>
 
@@ -3628,34 +3521,6 @@ export default function AdminMapPage() {
                     <Info className="w-4 h-4" />
                   </button>
                 </div>
-
-                {/* Auto-Save Toggle (Draft only) */}
-                {!isReadOnly && (
-                  <>
-                    <div className="h-5 w-px bg-slate-200 shrink-0" />
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => setAutoSaveEnabled((prev) => !prev)}
-                        title={
-                          autoSaveEnabled
-                            ? "ปิดระบบบันทึกอัตโนมัติ (ต้องกดบันทึกเอง)"
-                            : "เปิดระบบบันทึกอัตโนมัติ (บันทึกหลังหยุดแก้ไข 4.5 วิ + สำรองในเครื่องอัตโนมัติ)"
-                        }
-                        className={`h-9 px-2.5 rounded-xl border text-[11px] font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${autoSaveEnabled
-                          ? "bg-teal-50 border-teal-200 text-[#0F766E] hover:bg-teal-100"
-                          : "bg-slate-100 border-slate-200 text-slate-500 hover:bg-slate-200"
-                          }`}
-                      >
-                        <span
-                          className={`w-2 h-2 rounded-full shrink-0 ${autoSaveEnabled ? "bg-emerald-500" : "bg-slate-400"
-                            }`}
-                        />
-                        <span>{autoSaveEnabled ? "อัตโนมัติ: เปิด" : "อัตโนมัติ: ปิด"}</span>
-                      </button>
-                    </div>
-                  </>
-                )}
 
                 <div className="h-5 w-px bg-slate-200 shrink-0" />
 
@@ -4084,76 +3949,6 @@ export default function AdminMapPage() {
           )}
         </div>
 
-        {/* Compact Single-Row Bottom-Right Unsaved Draft Recovery Toast (strictly Draft matching activeVersionId, never shown on LIVE) */}
-        {!isReadOnly &&
-          recoverableDraft &&
-          recoverableDraft.versionId === activeVersionId &&
-          !draftRecoveryDismissed && (
-            <div className="absolute bottom-4 right-4 z-[440] max-w-[calc(100%-32px)] bg-white/95 backdrop-blur-md border border-slate-200/90 shadow-lg rounded-xl px-3.5 py-2 flex items-center gap-2.5 text-xs text-slate-700">
-              <AlertCircle className="w-3.5 h-3.5 text-amber-500 shrink-0" />
-              <span className="font-medium text-slate-700 whitespace-nowrap">
-                มีงาน 3D ค้างไว้ (
-                {new Date(recoverableDraft.savedAt).toLocaleTimeString("th-TH", {
-                  hour: "2-digit",
-                  minute: "2-digit",
-                })}
-                )
-              </span>
-              <div className="flex items-center gap-1.5 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setOverrides3D({
-                      overrides: recoverableDraft.payload.overrides || {},
-                      custom_parts: recoverableDraft.payload.custom_parts || [],
-                      custom_elements:
-                        recoverableDraft.payload.custom_elements || [],
-                      hidden_element_ids:
-                        recoverableDraft.payload.hidden_element_ids || [],
-                      walkway_lines: recoverableDraft.payload.walkway_lines || [],
-                      hidden_walkway_line_ids:
-                        recoverableDraft.payload.hidden_walkway_line_ids || [],
-                    });
-                    setHasUnsaved3D(true);
-                    setRecoverableDraft(null);
-                    setDraftRecoveryDismissed(false);
-                    showToast(
-                      "success",
-                      "กู้คืนงาน 3D ล่าสุดจากเครื่องแล้ว กำลังซิงค์ขึ้นเซิร์ฟเวอร์..."
-                    );
-                  }}
-                  className="bg-teal-600 hover:bg-teal-700 text-white px-2.5 py-1 rounded-lg text-xs font-medium cursor-pointer transition-colors"
-                >
-                  กู้คืน
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    try {
-                      window.localStorage.removeItem(
-                        getLocal3DDraftKey(activeVersionId)
-                      );
-                    } catch {
-                      // ignore
-                    }
-                    setRecoverableDraft(null);
-                  }}
-                  className="text-slate-500 hover:text-red-600 hover:bg-red-50 px-2 py-1 rounded-lg text-xs cursor-pointer transition-colors"
-                >
-                  ลบทิ้ง
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setDraftRecoveryDismissed(true)}
-                  title="ซ่อนแจ้งเตือนชั่วคราว"
-                  aria-label="ปิดการแจ้งเตือน"
-                  className="w-6 h-6 rounded-lg hover:bg-slate-100 text-slate-400 hover:text-slate-600 flex items-center justify-center cursor-pointer transition-colors"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            </div>
-          )}
       </div>{/* End Left/Main Map Canvas Flex Child */}
 
       {/* ==================== ADOBE-STYLE VERTICAL TOOL RAIL (Creation Tools + Shortcuts) ==================== */}
@@ -4466,29 +4261,6 @@ export default function AdminMapPage() {
                   </div>
                 </div>
 
-                <div className="rounded-xl border border-slate-200 bg-white p-3.5 space-y-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <div>
-                      <p className="text-xs font-bold text-slate-800">
-                        บันทึกอัตโนมัติ (Auto-Save)
-                      </p>
-                      <p className="text-[11px] text-slate-500">
-                        บันทึกขึ้นเซิร์ฟเวอร์อัตโนมัติหลังหยุดแก้ 4.5 วิ + สำรองในเครื่องตลอดเวลา
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setAutoSaveEnabled((prev) => !prev)}
-                      className={`h-8 px-3 rounded-lg border text-xs font-bold cursor-pointer shrink-0 ${autoSaveEnabled
-                        ? "bg-teal-50 border-teal-200 text-[#0F766E]"
-                        : "bg-slate-100 border-slate-200 text-slate-500"
-                        }`}
-                    >
-                      {autoSaveEnabled ? "เปิด" : "ปิด"}
-                    </button>
-                  </div>
-                </div>
-
                 <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-[11px] text-slate-600 space-y-1.5">
                   <p className="font-bold text-slate-700">คีย์ลัดมุมมอง (รองรับแป้นพิมพ์ไทย/อังกฤษ)</p>
                   <p>• กด <kbd className="px-1.5 py-0.5 rounded bg-white border border-slate-200 font-mono">Tab</kbd> ซ่อน/แสดงแผงนี้</p>
@@ -4593,7 +4365,7 @@ export default function AdminMapPage() {
                         .filter((b) => {
                           const q = placePickerSearch.trim().toLowerCase();
                           if (!q) return true;
-                          return `${b.name} ${b.building_code || ""}`
+                          return `${b.name} ${b.building_code || ""} ${b.badge_label || ""} ${b.keywords || ""}`
                             .toLowerCase()
                             .includes(q);
                         })
@@ -6155,24 +5927,6 @@ export default function AdminMapPage() {
                       )
                     }
                     placeholder="เช่น ตึก 8 ชั้น (อาคารหลักกลาง) หรือ ทางแยกหน้าป้อม รปภ."
-                    className="w-full min-h-[44px] px-3.5 rounded-xl bg-slate-50 border border-slate-200 text-sm text-[#0F172A] focus:bg-white focus:outline-none focus:border-[#0F766E]"
-                  />
-                </div>
-
-                {/* Keywords */}
-                <div>
-                  <label className="block text-sm font-semibold text-slate-700 mb-1">
-                    คำค้นหาและแผนกภายใน (Keywords)
-                  </label>
-                  <input
-                    type="text"
-                    value={nodeModal.keywords}
-                    onChange={(e) =>
-                      setNodeModal((prev) =>
-                        prev ? { ...prev, keywords: e.target.value } : null
-                      )
-                    }
-                    placeholder="คั่นด้วยเครื่องหมายจุลภาค เช่น MICU, Stroke, หอผู้ป่วยใน, ห้องยา"
                     className="w-full min-h-[44px] px-3.5 rounded-xl bg-slate-50 border border-slate-200 text-sm text-[#0F172A] focus:bg-white focus:outline-none focus:border-[#0F766E]"
                   />
                 </div>

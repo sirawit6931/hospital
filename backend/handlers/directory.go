@@ -10,6 +10,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"hospital-nav-backend/config"
+	"hospital-nav-backend/keywords"
 	"hospital-nav-backend/models"
 )
 
@@ -118,6 +119,13 @@ func UpdateCategory(c *gin.Context) {
 		c.JSON(http.StatusConflict, gin.H{"error": "ไม่สามารถบันทึกหมวดหมู่ได้ (slug อาจซ้ำกัน)"})
 		return
 	}
+	if beforeSnap.Name != item.Name {
+		var affectedBuildingIDs []uint
+		_ = config.DB.Model(&models.MapNode{}).Where("category_id = ? AND is_building = ?", item.ID, true).Pluck("id", &affectedBuildingIDs).Error
+		for _, bID := range affectedBuildingIDs {
+			_ = keywords.SyncBuildingKeywords(config.DB, bID)
+		}
+	}
 	RecordAuditLog(c, AuditEntry{
 		ActionType:  "category_update",
 		ActionLabel: "แก้ไขหมวดหมู่",
@@ -143,6 +151,8 @@ func DeleteCategory(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "ไม่พบหมวดหมู่ที่ต้องการลบ"})
 		return
 	}
+	var affectedBuildingIDs []uint
+	_ = config.DB.Model(&models.MapNode{}).Where("category_id = ? AND is_building = ?", id, true).Pluck("id", &affectedBuildingIDs).Error
 	if err := config.DB.Model(&models.MapNode{}).Where("category_id = ?", id).Update("category_id", nil).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถนำหมวดหมู่ออกจากอาคารได้"})
 		return
@@ -155,6 +165,9 @@ func DeleteCategory(c *gin.Context) {
 	if res.Error != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถลบหมวดหมู่ได้"})
 		return
+	}
+	for _, bID := range affectedBuildingIDs {
+		_ = keywords.SyncBuildingKeywords(config.DB, bID)
 	}
 	RecordAuditLog(c, AuditEntry{
 		ActionType:  "category_delete",
@@ -218,12 +231,13 @@ func CreateDepartment(c *gin.Context) {
 		Floor:          strings.TrimSpace(req.Floor),
 		OperatingHours: strings.TrimSpace(req.OperatingHours),
 		Phone:          strings.TrimSpace(req.Phone),
-		Keywords:       strings.TrimSpace(req.Keywords),
 	}
+	item.Keywords = keywords.GenerateDepartmentKeywords(item)
 	if err := config.DB.Create(&item).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถสร้างแผนกได้"})
 		return
 	}
+	_ = keywords.SyncBuildingKeywords(config.DB, item.NodeID)
 	RecordAuditLog(c, AuditEntry{
 		ActionType:  "department_create",
 		ActionLabel: "แก้ไขข้อมูลตึก",
@@ -263,6 +277,8 @@ func UpdateDepartment(c *gin.Context) {
 	}
 	beforeSnap := item
 
+	oldNodeID := beforeSnap.NodeID
+
 	item.NodeID = req.NodeID
 	if req.ClearCategory {
 		item.CategoryID = nil
@@ -273,11 +289,16 @@ func UpdateDepartment(c *gin.Context) {
 	item.Floor = strings.TrimSpace(req.Floor)
 	item.OperatingHours = strings.TrimSpace(req.OperatingHours)
 	item.Phone = strings.TrimSpace(req.Phone)
-	item.Keywords = strings.TrimSpace(req.Keywords)
+	item.Keywords = keywords.GenerateDepartmentKeywords(item)
 
 	if err := config.DB.Save(&item).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถบันทึกข้อมูลแผนกได้"})
 		return
+	}
+	// Auto-sync keywords on destination building, and also source building if moved across buildings.
+	_ = keywords.SyncBuildingKeywords(config.DB, item.NodeID)
+	if oldNodeID != 0 && oldNodeID != item.NodeID {
+		_ = keywords.SyncBuildingKeywords(config.DB, oldNodeID)
 	}
 	RecordAuditLog(c, AuditEntry{
 		ActionType:  "department_update",
@@ -312,6 +333,7 @@ func DeleteDepartment(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถลบแผนกได้"})
 		return
 	}
+	_ = keywords.SyncBuildingKeywords(config.DB, before.NodeID)
 	targetTitle := node.Name
 	if targetTitle == "" {
 		targetTitle = fmt.Sprintf("อาคาร #%d", before.NodeID)
